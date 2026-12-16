@@ -1,0 +1,12 @@
+# macOS / Xcode
+.DS_Store
+*.xcuserdatad/
+xcuserdata/
+DerivedData/
+build/
+.build/
+*.xcresult
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
