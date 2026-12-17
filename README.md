@@ -1,46 +1,34 @@
 # DoubleThink
 
-A lightweight macOS utility that opens menu bar items automatically when you hover over them.
+**Open Mac menu bar items by hovering.** DoubleThink is a lightweight macOS utility for browsing the menu bar without clicking each item.
 
----
+## What it does
 
-## Features
+- Opens Apple and third-party menu bar items after a brief hover.
+- Lets you move between adjacent menu items naturally.
+- Works with notched and external displays, and respects full-screen menu bar behavior.
+- Includes a menu bar control to pause hover detection or quit.
+- Can start automatically at login.
 
-- **Hover to Open**: Move your cursor over any Apple or third-party menu bar item to open it without clicking.
-- **Smooth Menu Browsing**: Slide naturally across adjacent menu items once a menu is open.
-- **Menu Bar Controls**: Click or hover the brain icon in the menu bar to pause/resume hover detection or quit DoubleThink cleanly.
-- **Multi-Monitor & Full-Screen Aware**: Adapts to notched displays, multiple monitors, and full-screen apps.
-- **Launch at Login**: Automatically starts when you sign in to your Mac (manageable in macOS Login Items).
+## Requirements
 
----
+- macOS 13 or later
+- Accessibility permission, so DoubleThink can observe pointer movement and activate menu bar items
 
-## Download & Install
+## Install
 
-1. Download **`DoubleThink.dmg`** from the [Releases](https://github.com/abhinavkarra/DoubleThink/releases) page (or directly from the repository).
-2. Open `DoubleThink.dmg` and drag **DoubleThink** into **Applications**.
-3. Launch **DoubleThink** from `/Applications`.
-4. When prompted, grant permission under **System Settings > Privacy & Security > Accessibility** so DoubleThink can respond to cursor movement in the menu bar.
+1. Download the latest `DoubleThink.dmg` from [GitHub Releases](https://github.com/abhinavkarra/DoubleThink/releases).
+2. Open the disk image and drag DoubleThink to Applications.
+3. Launch DoubleThink and allow it under **System Settings → Privacy & Security → Accessibility**.
+4. Hover over a menu bar item to open it. Use the brain icon to pause or quit.
 
-> **Updating from a previous build:** Quit DoubleThink from its menu bar icon, replace the app in `/Applications`, remove the previous DoubleThink entry under **System Settings > Privacy & Security > Accessibility**, and relaunch.
+## Build from source
 
----
+Requires Xcode on macOS.
 
-## Usage
-
-- **Open menus**: Rest your cursor briefly over any menu bar item.
-- **Pause / Resume**: Open the **DoubleThink** brain icon in the menu bar and toggle **Hover Enabled**.
-- **Quit**: Select **Quit DoubleThink** (`⌘Q`) from the brain menu bar icon.
-
----
-
-## Building from Source
-
-Requires **macOS 13.0+** and **Xcode**.
-
-```bash
+```sh
 git clone https://github.com/abhinavkarra/DoubleThink.git
 cd DoubleThink
-
 xcodebuild build \
   -project HoverMenu.xcodeproj \
   -scheme HoverMenu \
@@ -48,10 +36,17 @@ xcodebuild build \
   -destination "platform=macOS,arch=arm64"
 ```
 
-Or open `HoverMenu.xcodeproj` in Xcode and run (`⌘R`).
+You can also open `HoverMenu.xcodeproj` in Xcode and run the `HoverMenu` scheme.
 
----
+## Troubleshooting
+
+- **Hover does nothing:** Confirm DoubleThink is enabled in Accessibility settings, then quit and relaunch it.
+- **A menu does not open or switching behaves unexpectedly:** [Open an issue](https://github.com/abhinavkarra/DoubleThink/issues/new) with your macOS version, Mac/display setup, the menu bar item involved, and a short recording if possible.
 
 ## Contributing
 
-Issues, bug reports, and pull requests are welcome! Feel free to open an issue on GitHub to suggest improvements.
+Bug reports, ideas, and pull requests are welcome! Open an issue or submit a PR to contribute.
+
+## License
+
+See [LICENSE](LICENSE) for the terms that apply to this project.

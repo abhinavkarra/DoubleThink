@@ -81,15 +81,15 @@ final class MenuBarGeometryTests: XCTestCase {
     func testShouldSuppressRetriggerWithinRadius() {
         let last = CGPoint(x: 100, y: 960)
         XCTAssertFalse(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: last, lastTriggerLocation: nil))
-        XCTAssertTrue(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 111, y: 960), lastTriggerLocation: last))
-        XCTAssertFalse(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 112, y: 960), lastTriggerLocation: last))
+        XCTAssertTrue(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 109, y: 960), lastTriggerLocation: last))
+        XCTAssertFalse(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 110, y: 960), lastTriggerLocation: last))
     }
 
     func testShouldResetHoverTimerOnlyOutsideJitterRadius() {
         let pending = CGPoint(x: 200, y: 960)
         XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: pending, pendingHoverLocation: nil))
-        XCTAssertFalse(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 202, y: 963), pendingHoverLocation: pending))
-        XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 204, y: 960), pendingHoverLocation: pending))
+        XCTAssertFalse(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 202, y: 962), pendingHoverLocation: pending))
+        XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 203, y: 960), pendingHoverLocation: pending))
     }
 
     func testOpenMenuAndPopoverWindowsDetectsMenusAndPopoversWhileIgnoringFadingAndNotch() {
@@ -241,5 +241,219 @@ final class MenuBarGeometryTests: XCTestCase {
             MenuBarGeometry.followUpDecision(openMenus: [oldMenu], previousWindowIDs: prev, remainingWaitAttempts: 0),
             .abort
         )
+    }
+
+    func testIsPointOverExpandedOverlayIgnoresSpecifiedWindowsLowAlphaAndOffscreen() {
+        let layerKey = kCGWindowLayer as String
+        let alphaKey = kCGWindowAlpha as String
+        let boundsKey = kCGWindowBounds as String
+        let onscreenKey = kCGWindowIsOnscreen as String
+        let numberKey = kCGWindowNumber as String
+
+        let windows: [[String: Any]] = [
+            // Ignored by windowID
+            [numberKey: 99, layerKey: 25, alphaKey: 1.0, boundsKey: ["X": 700.0, "Y": 0.0, "Width": 300.0, "Height": 200.0]],
+            // Nearly transparent -> ignored
+            [numberKey: 100, layerKey: 25, alphaKey: 0.1, boundsKey: ["X": 1050.0, "Y": 0.0, "Width": 200.0, "Height": 200.0]],
+            // Offscreen -> ignored
+            [numberKey: 101, layerKey: 25, onscreenKey: false, alphaKey: 1.0, boundsKey: ["X": 1300.0, "Y": 0.0, "Width": 200.0, "Height": 200.0]],
+            // Active semi-transparent overlay -> blocks
+            [numberKey: 102, layerKey: 25, alphaKey: 0.5, boundsKey: ["X": 1550.0, "Y": 0.0, "Width": 200.0, "Height": 200.0]]
+        ]
+
+        XCTAssertFalse(MenuBarGeometry.isPointOverExpandedOverlay(
+            cgPoint: CGPoint(x: 800, y: 20),
+            in: windows,
+            minimumLayer: 25,
+            menuBarHeight: 38,
+            ignoringWindowIDs: [99]
+        ))
+        XCTAssertFalse(MenuBarGeometry.isPointOverExpandedOverlay(
+            cgPoint: CGPoint(x: 1100, y: 20),
+            in: windows,
+            minimumLayer: 25,
+            menuBarHeight: 38
+        ))
+        XCTAssertFalse(MenuBarGeometry.isPointOverExpandedOverlay(
+            cgPoint: CGPoint(x: 1350, y: 20),
+            in: windows,
+            minimumLayer: 25,
+            menuBarHeight: 38
+        ))
+        XCTAssertTrue(MenuBarGeometry.isPointOverExpandedOverlay(
+            cgPoint: CGPoint(x: 1600, y: 20),
+            in: windows,
+            minimumLayer: 25,
+            menuBarHeight: 38
+        ))
+    }
+
+    func testScreenMetricsEdgeCasesAndNonNotchedRightMenuBar() {
+        let invalidNotchOrder = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 944),
+            auxiliaryTopLeftArea: CGRect(x: 0, y: 944, width: 800, height: 38),
+            auxiliaryTopRightArea: CGRect(x: 750, y: 944, width: 762, height: 38)
+        )
+        XCTAssertNil(invalidNotchOrder.notchGapHorizontalRange)
+
+        let emptyAux = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 990),
+            auxiliaryTopLeftArea: .zero,
+            auxiliaryTopRightArea: .zero
+        )
+        XCTAssertNil(emptyAux.notchGapHorizontalRange)
+        XCTAssertEqual(emptyAux.menuBarHeight, 0)
+
+        // Non-notched external display (1512 .. 4072, midX = 2792)
+        XCTAssertFalse(MenuBarGeometry.isPointInRightMenuBar(CGPoint(x: 2791.9, y: 1430), screen: externalRightDisplay))
+        XCTAssertTrue(MenuBarGeometry.isPointInRightMenuBar(CGPoint(x: 2792, y: 1430), screen: externalRightDisplay))
+
+        XCTAssertNil(MenuBarGeometry.primaryScreenHeight(from: []))
+        XCTAssertEqual(MenuBarGeometry.primaryScreenHeight(from: [externalRightDisplay]), 1440)
+    }
+
+    func testShouldSkipClickForOpenMenusHandlesEmptyAndMixedOwners() {
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: [],
+            isInRightMenuBar: false,
+            isCursorOverAppleRightItem: false
+        ))
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: [],
+            isInRightMenuBar: true,
+            isCursorOverAppleRightItem: true
+        ))
+
+        let mixed = [
+            OpenMenuWindow(windowID: 1, ownerName: "LM Studio", ownerPID: 100, layer: 101,
+                           bounds: CGRect(x: 1100, y: 38, width: 200, height: 200)),
+            OpenMenuWindow(windowID: 2, ownerName: "MenuBarAgent", ownerPID: 200, layer: 101,
+                           bounds: CGRect(x: 1600, y: 38, width: 200, height: 200))
+        ]
+        XCTAssertTrue(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: mixed,
+            isInRightMenuBar: true,
+            isCursorOverAppleRightItem: true
+        ))
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: mixed,
+            isInRightMenuBar: true,
+            isCursorOverAppleRightItem: false
+        ))
+    }
+
+    func testBug1NonNSMenuFloatingPopoversAndNotificationCenterDrawerDetection() {
+        let layerKey = kCGWindowLayer as String
+        let alphaKey = kCGWindowAlpha as String
+        let boundsKey = kCGWindowBounds as String
+        let ownerKey = kCGWindowOwnerName as String
+        let pidKey = kCGWindowOwnerPID as String
+        let numberKey = kCGWindowNumber as String
+
+        let windows: [[String: Any]] = [
+            // Fullscreen Notification Center backdrop (must be ignored!)
+            [numberKey: 1, ownerKey: "Notification Center", pidKey: 799, layerKey: 23, alphaKey: 1.0,
+             boundsKey: ["X": 0.0, "Y": 0.0, "Width": 1920.0, "Height": 1243.0]],
+            // Right-side floating SwiftUI popover (layer 3)
+            [numberKey: 2, ownerKey: "Notes", pidKey: 800, layerKey: 3, alphaKey: 1.0,
+             boundsKey: ["X": 1300.0, "Y": 40.0, "Width": 280.0, "Height": 240.0]],
+            // Notification Center drawer (non-fullscreen)
+            [numberKey: 3, ownerKey: "Notification Center", pidKey: 799, layerKey: 23, alphaKey: 1.0,
+             boundsKey: ["X": 1520.0, "Y": 38.0, "Width": 380.0, "Height": 900.0]],
+            // Ordinary left-side floating palette (must NOT be treated as right-side menu)
+            [numberKey: 4, ownerKey: "Finder", pidKey: 801, layerKey: 3, alphaKey: 1.0,
+             boundsKey: ["X": 80.0, "Y": 45.0, "Width": 220.0, "Height": 300.0]]
+        ]
+
+        let open = MenuBarGeometry.openMenuAndPopoverWindows(
+            in: windows,
+            popupMenuLayer: 101,
+            statusLayer: 25,
+            floatingLayer: 3,
+            menuBarHeight: 38,
+            screenWidth: 1920,
+            rightAreaMinX: 1064,
+            notchGapHorizontalRange: 856...1064
+        )
+
+        XCTAssertEqual(open.map(\.ownerName), ["Notes", "Notification Center"])
+    }
+
+    func testBug2ScreenSharingPillVsAntigravityBoundaryAndTightGap() {
+        let purplePill = MenuBarStatusItem(rect: CGRect(x: 1318.5, y: 7, width: 49, height: 24), isAppleItem: true, ownerPID: 1108)
+        let antigravity = MenuBarStatusItem(rect: CGRect(x: 1374, y: 7, width: 40, height: 24), isAppleItem: false, ownerPID: 33262)
+        let items = [purplePill, antigravity]
+
+        // Moving 7pt from Antigravity's left edge (1374) into Purple Pill's right edge (1367) must NOT suppress
+        XCTAssertFalse(MenuBarGeometry.shouldSuppressForLastTrigger(
+            currentAppKitPoint: CGPoint(x: 1367, y: 1224),
+            currentCGPoint: CGPoint(x: 1367, y: 19),
+            currentItem: purplePill,
+            lastTriggerAppKitPoint: CGPoint(x: 1374, y: 1224),
+            lastTriggeredItem: antigravity
+        ))
+
+        // Crossing into a different item resets hover timer even within 3pt jitter radius
+        XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(
+            currentPoint: CGPoint(x: 1367, y: 1224),
+            pendingHoverLocation: CGPoint(x: 1369, y: 1224),
+            currentItem: purplePill,
+            pendingItem: antigravity,
+            jitterRadius: 3
+        ))
+
+        // Tight 6.5pt gap [1367.5 .. 1374] is detected, while open area to left (1200) is not
+        XCTAssertTrue(MenuBarGeometry.isPointInTightGapBetweenStatusItems(CGPoint(x: 1371, y: 19), in: items))
+        XCTAssertFalse(MenuBarGeometry.isPointInTightGapBetweenStatusItems(CGPoint(x: 1367, y: 19), in: items))
+        XCTAssertFalse(MenuBarGeometry.isPointInTightGapBetweenStatusItems(CGPoint(x: 1200, y: 19), in: items))
+    }
+
+    func testBug3ClockItemSuppressesRetriggerAcrossFullWidthAndWhenNotificationCenterOpen() {
+        let clock = MenuBarStatusItem(rect: CGRect(x: 1772, y: 0, width: 128, height: 38), isAppleItem: true, ownerPID: 1108)
+        let battery = MenuBarStatusItem(rect: CGRect(x: 1648, y: 0, width: 26, height: 38), isAppleItem: true, ownerPID: 1108)
+
+        XCTAssertTrue(MenuBarGeometry.isClockStatusItem(clock, screenWidth: 1920))
+        XCTAssertFalse(MenuBarGeometry.isClockStatusItem(battery, screenWidth: 1920))
+
+        // Moving 90pt inside the 128pt Clock item remains suppressed
+        XCTAssertTrue(MenuBarGeometry.shouldSuppressForLastTrigger(
+            currentAppKitPoint: CGPoint(x: 1875, y: 1224),
+            currentCGPoint: CGPoint(x: 1875, y: 19),
+            currentItem: clock,
+            lastTriggerAppKitPoint: CGPoint(x: 1785, y: 1224),
+            lastTriggeredItem: clock
+        ))
+
+        // Moving out to Battery is immediately allowed
+        XCTAssertFalse(MenuBarGeometry.shouldSuppressForLastTrigger(
+            currentAppKitPoint: CGPoint(x: 1660, y: 1224),
+            currentCGPoint: CGPoint(x: 1660, y: 19),
+            currentItem: battery,
+            lastTriggerAppKitPoint: CGPoint(x: 1785, y: 1224),
+            lastTriggeredItem: clock
+        ))
+
+        // When Notification Center is open, hovering Clock skips, while Battery still switches
+        let ncOpen = [OpenMenuWindow(
+            windowID: 50,
+            ownerName: "Notification Center",
+            ownerPID: 799,
+            layer: 23,
+            bounds: CGRect(x: 1520, y: 38, width: 380, height: 900)
+        )]
+        XCTAssertTrue(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: ncOpen,
+            isInRightMenuBar: true,
+            isCursorOverAppleRightItem: true,
+            isCursorOverClockItem: true
+        ))
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: ncOpen,
+            isInRightMenuBar: true,
+            isCursorOverAppleRightItem: true,
+            isCursorOverClockItem: false
+        ))
     }
 }
