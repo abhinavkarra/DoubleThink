@@ -9,11 +9,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let hoverDelay: TimeInterval = 0.075
         static let hoverTimerTolerance: TimeInterval = 0.002
         static let clickHoldDuration: TimeInterval = 0.008
-        static let switchFollowUpDelay: TimeInterval = 0.07
+        static let switchFollowUpDelay: TimeInterval = 0.065
+        static let maxSwitchWaitAttempts = 3
+        static let postClickVerifyDelay: TimeInterval = 0.14
         static let hoverJitterRadius: CGFloat = 4
         static let retriggerDistance: CGFloat = 12
         static let permissionPollInterval: TimeInterval = 1.0
-        static let appleStatusRectCacheTTL: TimeInterval = 2.0
+        static let appleStatusRectCacheTTL: TimeInterval = 0.5
         static let relaunchArg = "--relaunched-after-ax"
     }
 
@@ -28,13 +30,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var latencyActivity: NSObjectProtocol?
     private var hoverTimer: Timer?
     private var followUpTimer: Timer?
+    private var postClickVerifyTimer: Timer?
     private var permissionPollTimer: Timer?
     private var accessibilityObserver: NSObjectProtocol?
     private var accessibilityCheckWorkItem: DispatchWorkItem?
     private var hasHandledAccessibilityTransition = false
 
+    private var eventTap: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
+
     private var pendingHoverLocation: CGPoint?
     private var lastTriggerLocation: CGPoint?
 
@@ -55,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         cancelPendingHover()
         cancelFollowUpClick()
+        cancelPostClickVerify()
         stopPermissionObservers()
         stopMonitoring()
     }
@@ -83,8 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
 
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.2"
-        let headerItem = NSMenuItem(title: "DoubleThink v\(version)", action: nil, keyEquivalent: "")
+        let headerTitle: String
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !version.isEmpty {
+            headerTitle = "DoubleThink v\(version)"
+        } else {
+            headerTitle = "DoubleThink"
+        }
+        let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
         menu.addItem(headerItem)
 
@@ -119,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             cancelPendingHover()
             cancelFollowUpClick()
+            cancelPostClickVerify()
             lastTriggerLocation = nil
             endLowLatencyActivity()
         }
@@ -228,6 +242,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             beginLowLatencyActivityIfNeeded()
         }
 
+        if startCGEventTap() {
+            logger.notice("CGEventTap mouse monitor active.")
+            return
+        }
+
+        logger.warning("CGEventTap unavailable; falling back to NSEvent monitors.")
         if globalMouseMonitor == nil {
             globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
                 self?.handleMouseMove()
@@ -240,11 +260,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return event
             }
         }
+    }
 
-        logger.notice("Mouse monitors active.")
+    private func startCGEventTap() -> Bool {
+        if eventTap != nil {
+            return true
+        }
+
+        let mask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else {
+                return Unmanaged.passUnretained(event)
+            }
+            let delegate = Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue()
+
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let tap = delegate.eventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                    delegate.logger.warning("Re-enabled CGEventTap after disable event.")
+                }
+                return Unmanaged.passUnretained(event)
+            }
+
+            if type == .mouseMoved {
+                delegate.handleMouseMove()
+            }
+
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: userInfo
+        ),
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            return false
+        }
+
+        eventTap = tap
+        eventTapSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return true
     }
 
     private func stopMonitoring() {
+        if let source = eventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            eventTapSource = nil
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
             globalMouseMonitor = nil
@@ -313,6 +388,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         followUpTimer = nil
     }
 
+    private func cancelPostClickVerify() {
+        postClickVerifyTimer?.invalidate()
+        postClickVerifyTimer = nil
+    }
+
     private func triggerHoverClickIfEligible() {
         hoverTimer = nil
         pendingHoverLocation = nil
@@ -325,24 +405,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         simulateClick(at: evaluation.location, screens: evaluation.screens)
         lastTriggerLocation = evaluation.location
 
-        // If a modal NSMenu was open and this click only dismissed it without opening the new item yet,
-        // check shortly after and post one opening click if cursor stayed on the new icon.
         if !evaluation.openMenuWindowIDs.isEmpty {
-            scheduleFollowUpOpenCheck(at: evaluation.location, previousWindowIDs: evaluation.openMenuWindowIDs)
+            scheduleFollowUpOpenCheck(
+                at: evaluation.location,
+                previousWindowIDs: evaluation.openMenuWindowIDs,
+                remainingAttempts: Config.maxSwitchWaitAttempts
+            )
+        } else {
+            schedulePostClickVerify(expectedLocation: evaluation.location)
         }
     }
 
-    private func scheduleFollowUpOpenCheck(at originLocation: CGPoint, previousWindowIDs: Set<CGWindowID>) {
+    private func scheduleFollowUpOpenCheck(
+        at originLocation: CGPoint,
+        previousWindowIDs: Set<CGWindowID>,
+        remainingAttempts: Int
+    ) {
         cancelFollowUpClick()
         let timer = Timer(timeInterval: Config.switchFollowUpDelay, repeats: false) { [weak self] _ in
-            self?.performFollowUpOpenIfNeeded(originLocation: originLocation, previousWindowIDs: previousWindowIDs)
+            self?.performFollowUpOpenIfNeeded(
+                originLocation: originLocation,
+                previousWindowIDs: previousWindowIDs,
+                remainingAttempts: remainingAttempts
+            )
         }
         timer.tolerance = Config.hoverTimerTolerance
         RunLoop.main.add(timer, forMode: .common)
         followUpTimer = timer
     }
 
-    private func performFollowUpOpenIfNeeded(originLocation: CGPoint, previousWindowIDs: Set<CGWindowID>) {
+    private func performFollowUpOpenIfNeeded(
+        originLocation: CGPoint,
+        previousWindowIDs: Set<CGWindowID>,
+        remainingAttempts: Int
+    ) {
         followUpTimer = nil
 
         guard isHoverEnabled,
@@ -361,27 +457,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let openMenus = currentOpenMenus(for: screen)
+        let decision = MenuBarGeometry.followUpDecision(
+            openMenus: openMenus,
+            previousWindowIDs: previousWindowIDs,
+            remainingWaitAttempts: remainingAttempts
+        )
+
+        switch decision {
+        case .openNow:
+            logger.debug("Follow-up opening click after previous menu closed.")
+            simulateClick(at: currentLoc, screens: screens)
+            lastTriggerLocation = currentLoc
+            schedulePostClickVerify(expectedLocation: currentLoc)
+
+        case .waitForPreviousMenuToClose:
+            logger.debug("Follow-up waiting for previous menu to close (remaining=\(remainingAttempts, privacy: .public)).")
+            scheduleFollowUpOpenCheck(
+                at: originLocation,
+                previousWindowIDs: previousWindowIDs,
+                remainingAttempts: remainingAttempts - 1
+            )
+
+        case .abort:
+            if openMenus.isEmpty, lastTriggerLocation == originLocation {
+                lastTriggerLocation = nil
+            }
+        }
+    }
+
+    private func schedulePostClickVerify(expectedLocation: CGPoint) {
+        cancelPostClickVerify()
+        let timer = Timer(timeInterval: Config.postClickVerifyDelay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.postClickVerifyTimer = nil
+
+            guard self.lastTriggerLocation == expectedLocation else { return }
+
+            let currentLoc = NSEvent.mouseLocation
+            let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
+            guard let screen = MenuBarGeometry.screenContaining(point: currentLoc, screens: screens),
+                  MenuBarGeometry.isPointInMenuBar(currentLoc, screen: screen) else {
+                return
+            }
+
+            if self.currentOpenMenus(for: screen).isEmpty {
+                self.lastTriggerLocation = nil
+                self.logger.debug("Cleared lastTriggerLocation: no menu opened after click.")
+            }
+        }
+        timer.tolerance = 0.01
+        RunLoop.main.add(timer, forMode: .common)
+        postClickVerifyTimer = timer
+    }
+
+    private func currentOpenMenus(for screen: ScreenMetrics) -> [OpenMenuWindow] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return
+            return []
         }
-
-        let openMenus = MenuBarGeometry.openMenuAndPopoverWindows(
+        return MenuBarGeometry.openMenuAndPopoverWindows(
             in: windowList,
             popupMenuLayer: Int(CGWindowLevelForKey(.popUpMenuWindow)),
             statusLayer: Int(CGWindowLevelForKey(.statusWindow)),
             menuBarHeight: screen.menuBarHeight,
             notchGapHorizontalRange: screen.notchGapHorizontalRange
         )
-
-        // If either a popup menu is currently open or a brand-new window opened, do not click again.
-        let hasNewWindow = openMenus.contains { !previousWindowIDs.contains($0.windowID) }
-        guard openMenus.isEmpty && !hasNewWindow else {
-            return
-        }
-
-        simulateClick(at: currentLoc, screens: screens)
-        lastTriggerLocation = currentLoc
     }
 
     private struct MenuBarEvaluation {
@@ -409,6 +550,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastTriggerLocation: lastTriggerLocation,
             minimumDistance: Config.retriggerDistance
         ) else {
+            if checkWindowState {
+                logger.debug("Suppressed hover: within \(Config.retriggerDistance, privacy: .public)pt of last trigger.")
+            }
             return nil
         }
 
@@ -549,5 +693,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Config.clickHoldDuration) {
             mouseUp.post(tap: .cghidEventTap)
         }
+        logger.debug("Click posted at (\(cgLoc.x, privacy: .public), \(cgLoc.y, privacy: .public)).")
     }
 }

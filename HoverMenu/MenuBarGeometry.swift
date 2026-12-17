@@ -50,6 +50,12 @@ struct OpenMenuWindow: Equatable, Sendable {
     let bounds: CGRect
 }
 
+enum FollowUpDecision: Equatable, Sendable {
+    case openNow
+    case waitForPreviousMenuToClose
+    case abort
+}
+
 enum MenuBarGeometry {
     static let appleMenuOwnerNames: Set<String> = [
         "Control Center",
@@ -285,5 +291,23 @@ enum MenuBarGeometry {
         }
 
         return false
+    }
+
+    /// Determines how a post-dismiss switch check should proceed once a click was sent while a menu was open.
+    static func followUpDecision(
+        openMenus: [OpenMenuWindow],
+        previousWindowIDs: Set<CGWindowID>,
+        remainingWaitAttempts: Int
+    ) -> FollowUpDecision {
+        let hasNewWindow = openMenus.contains { !previousWindowIDs.contains($0.windowID) }
+        if hasNewWindow {
+            return .abort
+        }
+
+        if openMenus.isEmpty {
+            return .openNow
+        }
+
+        return remainingWaitAttempts > 0 ? .waitForPreviousMenuToClose : .abort
     }
 }

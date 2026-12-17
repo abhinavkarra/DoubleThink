@@ -207,4 +207,39 @@ final class MenuBarGeometryTests: XCTestCase {
             )
         )
     }
+
+    func testFollowUpDecisionHandlesClosedPreviousAndNewMenus() {
+        let oldMenu = OpenMenuWindow(
+            windowID: 10,
+            ownerName: "Antigravity",
+            ownerPID: 200,
+            layer: 25,
+            bounds: CGRect(x: 1100, y: 38, width: 250, height: 180)
+        )
+        let newMenu = OpenMenuWindow(
+            windowID: 20,
+            ownerName: "LM Studio",
+            ownerPID: 300,
+            layer: 101,
+            bounds: CGRect(x: 1150, y: 38, width: 220, height: 200)
+        )
+        let prev: Set<CGWindowID> = [10]
+
+        XCTAssertEqual(
+            MenuBarGeometry.followUpDecision(openMenus: [newMenu], previousWindowIDs: prev, remainingWaitAttempts: 3),
+            .abort
+        )
+        XCTAssertEqual(
+            MenuBarGeometry.followUpDecision(openMenus: [], previousWindowIDs: prev, remainingWaitAttempts: 3),
+            .openNow
+        )
+        XCTAssertEqual(
+            MenuBarGeometry.followUpDecision(openMenus: [oldMenu], previousWindowIDs: prev, remainingWaitAttempts: 2),
+            .waitForPreviousMenuToClose
+        )
+        XCTAssertEqual(
+            MenuBarGeometry.followUpDecision(openMenus: [oldMenu], previousWindowIDs: prev, remainingWaitAttempts: 0),
+            .abort
+        )
+    }
 }
