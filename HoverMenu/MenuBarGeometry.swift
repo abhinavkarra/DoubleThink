@@ -67,7 +67,7 @@ enum MenuBarGeometry {
     static func shouldSuppressRetrigger(
         currentPoint: CGPoint,
         lastTriggerLocation: CGPoint?,
-        minimumDistance: CGFloat = 15
+        minimumDistance: CGFloat = 8
     ) -> Bool {
         guard let lastLoc = lastTriggerLocation else {
             return false
@@ -80,7 +80,7 @@ enum MenuBarGeometry {
     static func shouldResetHoverTimer(
         currentPoint: CGPoint,
         pendingHoverLocation: CGPoint?,
-        jitterRadius: CGFloat = 6
+        jitterRadius: CGFloat = 4
     ) -> Bool {
         guard let pendingLoc = pendingHoverLocation else {
             return true

@@ -5,19 +5,28 @@ import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum Config {
-        static let hoverDelay: TimeInterval = 0.06
-        static let hoverTimerTolerance: TimeInterval = 0.005
-        static let hoverJitterRadius: CGFloat = 6
-        static let retriggerDistance: CGFloat = 15
+        static let hoverDelay: TimeInterval = 0.015
+        static let hoverTimerTolerance: TimeInterval = 0.001
+        static let clickHoldDuration: TimeInterval = 0.004
+        static let hoverJitterRadius: CGFloat = 4
+        static let retriggerDistance: CGFloat = 8
         static let permissionPollInterval: TimeInterval = 1.0
         static let relaunchArg = "--relaunched-after-ax"
     }
 
     private let logger = Logger(subsystem: "com.doublethink.app", category: "hover")
+    private let eventSource = CGEventSource(stateID: .hidSystemState)
+
+    private var statusItem: NSStatusItem?
+    private var toggleHoverMenuItem: NSMenuItem?
+    private var isHoverEnabled = true
+
+    private var latencyActivity: NSObjectProtocol?
     private var hoverTimer: Timer?
     private var permissionPollTimer: Timer?
     private var accessibilityObserver: NSObjectProtocol?
-    private var mouseMonitor: Any?
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
     private var pendingHoverLocation: CGPoint?
     private var lastTriggerLocation: CGPoint?
 
@@ -26,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
             return
         }
+        setupStatusItem()
         registerLaunchAtLoginIfNeeded()
         requestAccessibilityAndStartMonitoring()
     }
@@ -33,10 +43,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         cancelPendingHover()
         stopPermissionObservers()
-        if let monitor = mouseMonitor {
-            NSEvent.removeMonitor(monitor)
-            mouseMonitor = nil
+        stopMonitoring()
+    }
+
+    // MARK: - Menu Bar Item
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            let image = NSImage(systemSymbolName: "brain", accessibilityDescription: "DoubleThink")
+            image?.isTemplate = true
+            button.image = image
+            button.toolTip = "DoubleThink"
         }
+
+        let menu = NSMenu()
+
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+        let headerItem = NSMenuItem(title: "DoubleThink v\(version)", action: nil, keyEquivalent: "")
+        headerItem.isEnabled = false
+        menu.addItem(headerItem)
+
+        menu.addItem(.separator())
+
+        let toggleItem = NSMenuItem(title: "Hover Enabled", action: #selector(toggleHoverEnabled), keyEquivalent: "")
+        toggleItem.target = self
+        toggleItem.state = .on
+        menu.addItem(toggleItem)
+        toggleHoverMenuItem = toggleItem
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Quit DoubleThink", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc private func toggleHoverEnabled() {
+        isHoverEnabled.toggle()
+        toggleHoverMenuItem?.state = isHoverEnabled ? .on : .off
+
+        if let button = statusItem?.button {
+            button.appearsDisabled = !isHoverEnabled
+        }
+
+        if isHoverEnabled {
+            beginLowLatencyActivityIfNeeded()
+        } else {
+            cancelPendingHover()
+            lastTriggerLocation = nil
+            endLowLatencyActivity()
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
     }
 
     // MARK: - Launch at Login
@@ -53,14 +117,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Accessibility & Global Mouse Monitoring
+    // MARK: - Accessibility & Mouse Monitoring
 
     private func requestAccessibilityAndStartMonitoring() {
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [promptKey: true] as CFDictionary
 
         if AXIsProcessTrustedWithOptions(options) {
-            logger.notice("Accessibility trusted at launch; starting global mouse monitor.")
+            logger.notice("Accessibility trusted at launch; starting mouse monitor.")
             startMonitoring()
             return
         }
@@ -94,7 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            Bundle.main.bundleURL.pathExtension == "app" {
             relaunchApp()
         } else {
-            logger.notice("Accessibility granted; starting global mouse monitor.")
+            logger.notice("Accessibility granted; starting mouse monitor.")
             startMonitoring()
         }
     }
@@ -128,18 +192,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startMonitoring() {
-        guard mouseMonitor == nil else { return }
-
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
-            self?.handleMouseMove()
+        if isHoverEnabled {
+            beginLowLatencyActivityIfNeeded()
         }
-        logger.notice("Global mouse monitor active.")
+
+        if globalMouseMonitor == nil {
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+                self?.handleMouseMove()
+            }
+        }
+
+        if localMouseMonitor == nil {
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+                self?.handleMouseMove()
+                return event
+            }
+        }
+
+        logger.notice("Mouse monitors active.")
+    }
+
+    private func stopMonitoring() {
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMonitor = nil
+        }
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMonitor = nil
+        }
+        endLowLatencyActivity()
+    }
+
+    private func beginLowLatencyActivityIfNeeded() {
+        guard latencyActivity == nil else { return }
+        latencyActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Low-latency menu bar hover detection"
+        )
+    }
+
+    private func endLowLatencyActivity() {
+        if let activity = latencyActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            latencyActivity = nil
+        }
     }
 
     // MARK: - Hover Handling
 
     private func handleMouseMove() {
-        guard let target = currentEligibleMenuBarTarget(checkOpenMenu: false) else {
+        guard isHoverEnabled,
+              let target = currentEligibleMenuBarTarget(checkOpenMenu: false) else {
             cancelPendingHover()
             return
         }
@@ -174,7 +278,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hoverTimer = nil
         pendingHoverLocation = nil
 
-        guard let target = currentEligibleMenuBarTarget(checkOpenMenu: true) else {
+        guard isHoverEnabled,
+              let target = currentEligibleMenuBarTarget(checkOpenMenu: true) else {
             return
         }
 
@@ -228,7 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let cgLoc = MenuBarGeometry.cgPoint(fromAppKit: nsLoc, primaryScreenHeight: primaryHeight)
 
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        guard let source = eventSource ?? CGEventSource(stateID: .hidSystemState),
               let mouseDown = CGEvent(
                 mouseEventSource: source,
                 mouseType: .leftMouseDown,
@@ -249,6 +354,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mouseUp.setIntegerValueField(.mouseEventClickState, value: 1)
 
         mouseDown.post(tap: .cghidEventTap)
-        mouseUp.post(tap: .cghidEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Config.clickHoldDuration) {
+            mouseUp.post(tap: .cghidEventTap)
+        }
     }
 }

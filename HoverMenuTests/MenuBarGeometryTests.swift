@@ -68,15 +68,15 @@ final class MenuBarGeometryTests: XCTestCase {
     func testShouldSuppressRetriggerWithinRadius() {
         let last = CGPoint(x: 100, y: 960)
         XCTAssertFalse(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: last, lastTriggerLocation: nil))
-        XCTAssertTrue(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 110, y: 960), lastTriggerLocation: last))
-        XCTAssertFalse(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 115, y: 960), lastTriggerLocation: last))
+        XCTAssertTrue(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 107, y: 960), lastTriggerLocation: last))
+        XCTAssertFalse(MenuBarGeometry.shouldSuppressRetrigger(currentPoint: CGPoint(x: 108, y: 960), lastTriggerLocation: last))
     }
 
     func testShouldResetHoverTimerOnlyOutsideJitterRadius() {
         let pending = CGPoint(x: 200, y: 960)
         XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: pending, pendingHoverLocation: nil))
-        XCTAssertFalse(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 204, y: 963), pendingHoverLocation: pending))
-        XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 206, y: 960), pendingHoverLocation: pending))
+        XCTAssertFalse(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 202, y: 963), pendingHoverLocation: pending))
+        XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 204, y: 960), pendingHoverLocation: pending))
     }
 
     func testHasVisiblePopupMenuDetectsLayer101WithAlphaAndBounds() {
