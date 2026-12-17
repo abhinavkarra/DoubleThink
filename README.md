@@ -45,7 +45,7 @@ You can also open `HoverMenu.xcodeproj` in Xcode and run the `HoverMenu` scheme.
 
 ## Contributing
 
-Bug reports, ideas, and pull requests are welcome! Open an issue or submit a PR to contribute.
+Bug reports, ideas, and pull requests are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for how to help.
 
 ## License
 
