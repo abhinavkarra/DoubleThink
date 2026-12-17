@@ -25,9 +25,39 @@ struct ScreenMetrics: Equatable, Sendable {
         self.auxiliaryTopLeftArea = screen.auxiliaryTopLeftArea
         self.auxiliaryTopRightArea = screen.auxiliaryTopRightArea
     }
+
+    var menuBarHeight: CGFloat {
+        max(0, frame.maxY - visibleFrame.maxY)
+    }
+
+    var notchGapHorizontalRange: ClosedRange<CGFloat>? {
+        guard let left = auxiliaryTopLeftArea,
+              let right = auxiliaryTopRightArea,
+              !left.isEmpty,
+              !right.isEmpty,
+              left.maxX < right.minX else {
+            return nil
+        }
+        return left.maxX...right.minX
+    }
+}
+
+struct OpenMenuWindow: Equatable, Sendable {
+    let windowID: CGWindowID
+    let ownerName: String
+    let ownerPID: pid_t
+    let layer: Int
+    let bounds: CGRect
 }
 
 enum MenuBarGeometry {
+    static let appleMenuOwnerNames: Set<String> = [
+        "Control Center",
+        "SystemUIServer",
+        "Window Server",
+        "MenuBarAgent"
+    ]
+
     /// Checks inclusive rectangle containment so points resting on the top or right screen edge still match.
     static func rectContainsInclusive(_ rect: CGRect, point: CGPoint) -> Bool {
         point.x >= rect.minX &&
@@ -47,7 +77,7 @@ enum MenuBarGeometry {
     /// Returns `true` when `point` lies within a visible menu bar strip at the top of `screen`,
     /// automatically excluding the center hardware notch area on notched displays.
     static func isPointInMenuBar(_ point: CGPoint, screen: ScreenMetrics) -> Bool {
-        let menuBarHeight = screen.frame.maxY - screen.visibleFrame.maxY
+        let menuBarHeight = screen.menuBarHeight
         guard menuBarHeight > 0 else {
             return false
         }
@@ -68,6 +98,14 @@ enum MenuBarGeometry {
             height: menuBarHeight
         )
         return rectContainsInclusive(menuBarRect, point: point)
+    }
+
+    /// Returns `true` when `point` lies in the right-hand menu bar area (status items).
+    static func isPointInRightMenuBar(_ point: CGPoint, screen: ScreenMetrics) -> Bool {
+        guard let rightArea = screen.auxiliaryTopRightArea, !rightArea.isEmpty else {
+            return isPointInMenuBar(point, screen: screen) && point.x >= screen.frame.midX
+        }
+        return rectContainsInclusive(rightArea, point: point)
     }
 
     /// Determines the primary display height used to convert between AppKit and CoreGraphics Y coordinates.
@@ -93,7 +131,7 @@ enum MenuBarGeometry {
     static func shouldSuppressRetrigger(
         currentPoint: CGPoint,
         lastTriggerLocation: CGPoint?,
-        minimumDistance: CGFloat = 10
+        minimumDistance: CGFloat = 12
     ) -> Bool {
         guard let lastLoc = lastTriggerLocation else {
             return false
@@ -114,18 +152,28 @@ enum MenuBarGeometry {
         return !isWithinRadius(currentPoint, pendingLoc, radius: jitterRadius)
     }
 
-    /// Checks `CGWindowListCopyWindowInfo` dictionaries for an active, fully visible popup menu window.
-    /// Ignores fading-out menus (`alpha < 0.95`) so moving to the next icon after closing a menu isn't blocked.
-    static func hasVisiblePopupMenu(in windowInfoList: [[String: Any]], popupMenuLayer: Int) -> Bool {
+    /// Collects visible, on-screen, non-fading (`alpha >= 0.95`) popup menus (`layer == popupMenuLayer`)
+    /// and status-bar popovers (`layer >= statusLayer`, taller than the menu bar, anchored near top,
+    /// and not centered inside a hardware notch cutout).
+    static func openMenuAndPopoverWindows(
+        in windowInfoList: [[String: Any]],
+        popupMenuLayer: Int,
+        statusLayer: Int,
+        menuBarHeight: CGFloat,
+        notchGapHorizontalRange: ClosedRange<CGFloat>? = nil
+    ) -> [OpenMenuWindow] {
         let layerKey = kCGWindowLayer as String
         let alphaKey = kCGWindowAlpha as String
         let boundsKey = kCGWindowBounds as String
         let onscreenKey = kCGWindowIsOnscreen as String
+        let ownerKey = kCGWindowOwnerName as String
+        let pidKey = kCGWindowOwnerPID as String
+        let numberKey = kCGWindowNumber as String
+
+        var result: [OpenMenuWindow] = []
 
         for info in windowInfoList {
-            guard let layer = info[layerKey] as? Int, layer == popupMenuLayer else {
-                continue
-            }
+            guard let layer = info[layerKey] as? Int else { continue }
 
             if let onscreen = info[onscreenKey] as? Bool, !onscreen {
                 continue
@@ -135,17 +183,43 @@ enum MenuBarGeometry {
                 continue
             }
 
-            if let boundsDict = info[boundsKey] as? [String: Any],
-               let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
-                guard rect.width > 1 && rect.height > 1 else {
-                    continue
-                }
+            guard let boundsDict = info[boundsKey] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.width > 1 && rect.height > 1 else {
+                continue
             }
 
-            return true
+            let isPopupMenu = layer == popupMenuLayer
+            let isMenuAnchoredPopover = layer >= statusLayer &&
+                                        layer < popupMenuLayer &&
+                                        rect.height > menuBarHeight + 4 &&
+                                        rect.minY <= menuBarHeight + 24
+
+            guard isPopupMenu || isMenuAnchoredPopover else {
+                continue
+            }
+
+            // Exclude notch-centered overlays (e.g. notch utility widgets) from open-menu tracking.
+            if !isPopupMenu,
+               let notchRange = notchGapHorizontalRange,
+               notchRange.contains(rect.midX) {
+                continue
+            }
+
+            let windowID = (info[numberKey] as? UInt32) ?? CGWindowID(info[numberKey] as? Int ?? 0)
+            let ownerName = (info[ownerKey] as? String) ?? ""
+            let ownerPID = pid_t(info[pidKey] as? Int ?? 0)
+
+            result.append(OpenMenuWindow(
+                windowID: windowID,
+                ownerName: ownerName,
+                ownerPID: ownerPID,
+                layer: layer,
+                bounds: rect
+            ))
         }
 
-        return false
+        return result
     }
 
     /// Returns `true` when `cgPoint` lies inside an expanded overlay/notch window or open popover
@@ -183,6 +257,31 @@ enum MenuBarGeometry {
             if rect.contains(cgPoint) {
                 return true
             }
+        }
+
+        return false
+    }
+
+    /// Decides whether to skip clicking when a menu or popover is already open.
+    /// - On the left menu bar, native hover-switching handles adjacent items, so always skip.
+    /// - On the right menu bar, skip if an Apple menu is open AND the cursor is on an Apple item
+    ///   (native hover-switching handles it). Otherwise, allow switching to a different status item.
+    static func shouldSkipClickForOpenMenus(
+        openMenus: [OpenMenuWindow],
+        isInRightMenuBar: Bool,
+        isCursorOverAppleRightItem: Bool
+    ) -> Bool {
+        guard !openMenus.isEmpty else {
+            return false
+        }
+
+        guard isInRightMenuBar else {
+            return true
+        }
+
+        let hasOpenAppleMenu = openMenus.contains { appleMenuOwnerNames.contains($0.ownerName) }
+        if hasOpenAppleMenu && isCursorOverAppleRightItem {
+            return true
         }
 
         return false

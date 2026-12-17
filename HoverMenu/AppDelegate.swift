@@ -1,3 +1,4 @@
+import ApplicationServices
 import Cocoa
 import CoreGraphics
 import os
@@ -5,12 +6,14 @@ import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum Config {
-        static let hoverDelay: TimeInterval = 0.08
+        static let hoverDelay: TimeInterval = 0.075
         static let hoverTimerTolerance: TimeInterval = 0.002
         static let clickHoldDuration: TimeInterval = 0.008
+        static let switchFollowUpDelay: TimeInterval = 0.07
         static let hoverJitterRadius: CGFloat = 4
-        static let retriggerDistance: CGFloat = 10
+        static let retriggerDistance: CGFloat = 12
         static let permissionPollInterval: TimeInterval = 1.0
+        static let appleStatusRectCacheTTL: TimeInterval = 2.0
         static let relaunchArg = "--relaunched-after-ax"
     }
 
@@ -24,18 +27,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var latencyActivity: NSObjectProtocol?
     private var hoverTimer: Timer?
+    private var followUpTimer: Timer?
     private var permissionPollTimer: Timer?
     private var accessibilityObserver: NSObjectProtocol?
+    private var accessibilityCheckWorkItem: DispatchWorkItem?
+    private var hasHandledAccessibilityTransition = false
+
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var pendingHoverLocation: CGPoint?
     private var lastTriggerLocation: CGPoint?
+
+    private var cachedAppleStatusRects: [CGRect] = []
+    private var cachedAppleStatusRectsTimestamp: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Avoid prompting for Accessibility or registering Login Items when hosted by XCTest.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
             return
         }
+        terminateDuplicateInstances()
         setupStatusItem()
         registerLaunchAtLoginIfNeeded()
         requestAccessibilityAndStartMonitoring()
@@ -43,8 +54,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         cancelPendingHover()
+        cancelFollowUpClick()
         stopPermissionObservers()
         stopMonitoring()
+    }
+
+    // MARK: - Single Instance
+
+    private func terminateDuplicateInstances() {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) where app.processIdentifier != currentPID {
+            logger.notice("Terminating duplicate DoubleThink instance (pid=\(app.processIdentifier, privacy: .public)).")
+            app.terminate()
+        }
     }
 
     // MARK: - Menu Bar Item
@@ -60,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
 
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.2"
         let headerItem = NSMenuItem(title: "DoubleThink v\(version)", action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
         menu.addItem(headerItem)
@@ -95,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             beginLowLatencyActivityIfNeeded()
         } else {
             cancelPendingHover()
+            cancelFollowUpClick()
             lastTriggerLocation = nil
             endLowLatencyActivity()
         }
@@ -136,9 +160,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard let self, !self.hasHandledAccessibilityTransition else { return }
+            self.accessibilityCheckWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
                 self?.checkAccessibilityTransition()
             }
+            self.accessibilityCheckWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
         }
 
         permissionPollTimer = Timer.scheduledTimer(
@@ -150,7 +178,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkAccessibilityTransition() {
-        guard AXIsProcessTrusted() else { return }
+        guard !hasHandledAccessibilityTransition, AXIsProcessTrusted() else { return }
+        hasHandledAccessibilityTransition = true
         stopPermissionObservers()
 
         // macOS SkyLight/WindowServer caches event-posting permission at process launch,
@@ -165,6 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func stopPermissionObservers() {
+        accessibilityCheckWorkItem?.cancel()
+        accessibilityCheckWorkItem = nil
         permissionPollTimer?.invalidate()
         permissionPollTimer = nil
         if let observer = accessibilityObserver {
@@ -244,14 +275,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleMouseMove() {
         guard isHoverEnabled,
-              let target = currentEligibleMenuBarTarget(checkWindowState: false) else {
+              let evaluation = evaluateMenuBarTarget(checkWindowState: false) else {
             cancelPendingHover()
+            cancelFollowUpClick()
             return
         }
 
-        if hoverTimer != nil,
+        if let activeTimer = hoverTimer, activeTimer.isValid,
            !MenuBarGeometry.shouldResetHoverTimer(
-               currentPoint: target.location,
+               currentPoint: evaluation.location,
                pendingHoverLocation: pendingHoverLocation,
                jitterRadius: Config.hoverJitterRadius
            ) {
@@ -259,7 +291,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         cancelPendingHover()
-        pendingHoverLocation = target.location
+        cancelFollowUpClick()
+        pendingHoverLocation = evaluation.location
 
         let timer = Timer(timeInterval: Config.hoverDelay, repeats: false) { [weak self] _ in
             self?.triggerHoverClickIfEligible()
@@ -275,20 +308,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingHoverLocation = nil
     }
 
+    private func cancelFollowUpClick() {
+        followUpTimer?.invalidate()
+        followUpTimer = nil
+    }
+
     private func triggerHoverClickIfEligible() {
         hoverTimer = nil
         pendingHoverLocation = nil
 
         guard isHoverEnabled,
-              let target = currentEligibleMenuBarTarget(checkWindowState: true) else {
+              let evaluation = evaluateMenuBarTarget(checkWindowState: true) else {
             return
         }
 
-        simulateClick(at: target.location, screens: target.screens)
-        lastTriggerLocation = target.location
+        simulateClick(at: evaluation.location, screens: evaluation.screens)
+        lastTriggerLocation = evaluation.location
+
+        // If a modal NSMenu was open and this click only dismissed it without opening the new item yet,
+        // check shortly after and post one opening click if cursor stayed on the new icon.
+        if !evaluation.openMenuWindowIDs.isEmpty {
+            scheduleFollowUpOpenCheck(at: evaluation.location, previousWindowIDs: evaluation.openMenuWindowIDs)
+        }
     }
 
-    private func currentEligibleMenuBarTarget(checkWindowState: Bool) -> (location: CGPoint, screens: [ScreenMetrics])? {
+    private func scheduleFollowUpOpenCheck(at originLocation: CGPoint, previousWindowIDs: Set<CGWindowID>) {
+        cancelFollowUpClick()
+        let timer = Timer(timeInterval: Config.switchFollowUpDelay, repeats: false) { [weak self] _ in
+            self?.performFollowUpOpenIfNeeded(originLocation: originLocation, previousWindowIDs: previousWindowIDs)
+        }
+        timer.tolerance = Config.hoverTimerTolerance
+        RunLoop.main.add(timer, forMode: .common)
+        followUpTimer = timer
+    }
+
+    private func performFollowUpOpenIfNeeded(originLocation: CGPoint, previousWindowIDs: Set<CGWindowID>) {
+        followUpTimer = nil
+
+        guard isHoverEnabled,
+              NSEvent.pressedMouseButtons == 0 else {
+            return
+        }
+
+        let currentLoc = NSEvent.mouseLocation
+        guard MenuBarGeometry.isWithinRadius(currentLoc, originLocation, radius: Config.hoverJitterRadius) else {
+            return
+        }
+
+        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
+        guard let screen = MenuBarGeometry.screenContaining(point: currentLoc, screens: screens),
+              MenuBarGeometry.isPointInMenuBar(currentLoc, screen: screen) else {
+            return
+        }
+
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return
+        }
+
+        let openMenus = MenuBarGeometry.openMenuAndPopoverWindows(
+            in: windowList,
+            popupMenuLayer: Int(CGWindowLevelForKey(.popUpMenuWindow)),
+            statusLayer: Int(CGWindowLevelForKey(.statusWindow)),
+            menuBarHeight: screen.menuBarHeight,
+            notchGapHorizontalRange: screen.notchGapHorizontalRange
+        )
+
+        // If either a popup menu is currently open or a brand-new window opened, do not click again.
+        let hasNewWindow = openMenus.contains { !previousWindowIDs.contains($0.windowID) }
+        guard openMenus.isEmpty && !hasNewWindow else {
+            return
+        }
+
+        simulateClick(at: currentLoc, screens: screens)
+        lastTriggerLocation = currentLoc
+    }
+
+    private struct MenuBarEvaluation {
+        let location: CGPoint
+        let screens: [ScreenMetrics]
+        let openMenuWindowIDs: Set<CGWindowID>
+    }
+
+    private func evaluateMenuBarTarget(checkWindowState: Bool) -> MenuBarEvaluation? {
         guard NSEvent.pressedMouseButtons == 0 else {
             return nil
         }
@@ -310,35 +412,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
 
-        if checkWindowState {
-            let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-            if let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] {
-                let popupLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
-                if MenuBarGeometry.hasVisiblePopupMenu(in: windowList, popupMenuLayer: popupLayer) {
-                    logger.debug("Skipping hover click: popup menu already open.")
-                    return nil
-                }
+        guard checkWindowState else {
+            return MenuBarEvaluation(location: mouseLoc, screens: screens, openMenuWindowIDs: [])
+        }
 
-                let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens)
-                    ?? CGDisplayBounds(CGMainDisplayID()).height
-                if primaryHeight > 0 {
-                    let cgPoint = MenuBarGeometry.cgPoint(fromAppKit: mouseLoc, primaryScreenHeight: primaryHeight)
-                    let menuBarHeight = screen.frame.maxY - screen.visibleFrame.maxY
-                    let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
-                    if MenuBarGeometry.isPointOverExpandedOverlay(
-                        cgPoint: cgPoint,
-                        in: windowList,
-                        minimumLayer: statusLayer,
-                        menuBarHeight: menuBarHeight
-                    ) {
-                        logger.debug("Skipping hover click: cursor is over an expanded overlay or notch panel.")
-                        return nil
-                    }
-                }
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return MenuBarEvaluation(location: mouseLoc, screens: screens, openMenuWindowIDs: [])
+        }
+
+        let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens)
+            ?? CGDisplayBounds(CGMainDisplayID()).height
+        let cgPoint = MenuBarGeometry.cgPoint(fromAppKit: mouseLoc, primaryScreenHeight: primaryHeight)
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+
+        if primaryHeight > 0,
+           MenuBarGeometry.isPointOverExpandedOverlay(
+               cgPoint: cgPoint,
+               in: windowList,
+               minimumLayer: statusLayer,
+               menuBarHeight: screen.menuBarHeight
+           ) {
+            logger.debug("Skipping hover click: cursor is over an expanded overlay or notch panel.")
+            return nil
+        }
+
+        let openMenus = MenuBarGeometry.openMenuAndPopoverWindows(
+            in: windowList,
+            popupMenuLayer: Int(CGWindowLevelForKey(.popUpMenuWindow)),
+            statusLayer: statusLayer,
+            menuBarHeight: screen.menuBarHeight,
+            notchGapHorizontalRange: screen.notchGapHorizontalRange
+        )
+
+        if !openMenus.isEmpty {
+            let isInRight = MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen)
+            let isOverAppleRight = isInRight && primaryHeight > 0 && isCGPointOverAppleRightStatusItem(cgPoint)
+            if MenuBarGeometry.shouldSkipClickForOpenMenus(
+                openMenus: openMenus,
+                isInRightMenuBar: isInRight,
+                isCursorOverAppleRightItem: isOverAppleRight
+            ) {
+                logger.debug("Skipping hover click: native hover-switching active.")
+                return nil
             }
         }
 
-        return (mouseLoc, screens)
+        return MenuBarEvaluation(
+            location: mouseLoc,
+            screens: screens,
+            openMenuWindowIDs: Set(openMenus.map(\.windowID))
+        )
+    }
+
+    private func isCGPointOverAppleRightStatusItem(_ cgPoint: CGPoint) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - cachedAppleStatusRectsTimestamp > Config.appleStatusRectCacheTTL {
+            cachedAppleStatusRects = queryAppleRightStatusRects()
+            cachedAppleStatusRectsTimestamp = now
+        }
+        return cachedAppleStatusRects.contains { MenuBarGeometry.rectContainsInclusive($0, point: cgPoint) }
+    }
+
+    private func queryAppleRightStatusRects() -> [CGRect] {
+        guard let agentPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent")
+            .first?.processIdentifier else {
+            return []
+        }
+
+        let agentAX = AXUIElementCreateApplication(agentPID)
+        var extrasBar: AnyObject?
+        guard AXUIElementCopyAttributeValue(agentAX, kAXExtrasMenuBarAttribute as CFString, &extrasBar) == .success,
+              let barElement = extrasBar else {
+            return []
+        }
+
+        var children: AnyObject?
+        guard AXUIElementCopyAttributeValue(barElement as! AXUIElement, kAXChildrenAttribute as CFString, &children) == .success,
+              let items = children as? [AXUIElement] else {
+            return []
+        }
+
+        var rects: [CGRect] = []
+        for item in items {
+            var posValue: AnyObject?
+            var sizeValue: AnyObject?
+            guard AXUIElementCopyAttributeValue(item, kAXPositionAttribute as CFString, &posValue) == .success,
+                  AXUIElementCopyAttributeValue(item, kAXSizeAttribute as CFString, &sizeValue) == .success,
+                  let posAX = posValue,
+                  let sizeAX = sizeValue else {
+                continue
+            }
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            if AXValueGetValue(posAX as! AXValue, .cgPoint, &origin),
+               AXValueGetValue(sizeAX as! AXValue, .cgSize, &size),
+               size.width > 0, size.height > 0 {
+                rects.append(CGRect(origin: origin, size: size))
+            }
+        }
+        return rects
     }
 
     private func simulateClick(at nsLoc: CGPoint, screens: [ScreenMetrics]) {
