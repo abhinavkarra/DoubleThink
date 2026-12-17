@@ -5,17 +5,18 @@ import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum Config {
-        static let hoverDelay: TimeInterval = 0.015
-        static let hoverTimerTolerance: TimeInterval = 0.001
-        static let clickHoldDuration: TimeInterval = 0.004
+        static let hoverDelay: TimeInterval = 0.08
+        static let hoverTimerTolerance: TimeInterval = 0.002
+        static let clickHoldDuration: TimeInterval = 0.008
         static let hoverJitterRadius: CGFloat = 4
-        static let retriggerDistance: CGFloat = 8
+        static let retriggerDistance: CGFloat = 10
         static let permissionPollInterval: TimeInterval = 1.0
         static let relaunchArg = "--relaunched-after-ax"
     }
 
     private let logger = Logger(subsystem: "com.doublethink.app", category: "hover")
     private let eventSource = CGEventSource(stateID: .hidSystemState)
+    private var nextEventNumber: Int64 = 1
 
     private var statusItem: NSStatusItem?
     private var toggleHoverMenuItem: NSMenuItem?
@@ -243,7 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleMouseMove() {
         guard isHoverEnabled,
-              let target = currentEligibleMenuBarTarget(checkOpenMenu: false) else {
+              let target = currentEligibleMenuBarTarget(checkWindowState: false) else {
             cancelPendingHover()
             return
         }
@@ -279,7 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingHoverLocation = nil
 
         guard isHoverEnabled,
-              let target = currentEligibleMenuBarTarget(checkOpenMenu: true) else {
+              let target = currentEligibleMenuBarTarget(checkWindowState: true) else {
             return
         }
 
@@ -287,7 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastTriggerLocation = target.location
     }
 
-    private func currentEligibleMenuBarTarget(checkOpenMenu: Bool) -> (location: CGPoint, screens: [ScreenMetrics])? {
+    private func currentEligibleMenuBarTarget(checkWindowState: Bool) -> (location: CGPoint, screens: [ScreenMetrics])? {
         guard NSEvent.pressedMouseButtons == 0 else {
             return nil
         }
@@ -309,21 +310,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
 
-        if checkOpenMenu, isMenuAlreadyOpen() {
-            logger.debug("Skipping hover click: popup menu already open.")
-            return nil
+        if checkWindowState {
+            let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+            if let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] {
+                let popupLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+                if MenuBarGeometry.hasVisiblePopupMenu(in: windowList, popupMenuLayer: popupLayer) {
+                    logger.debug("Skipping hover click: popup menu already open.")
+                    return nil
+                }
+
+                let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens)
+                    ?? CGDisplayBounds(CGMainDisplayID()).height
+                if primaryHeight > 0 {
+                    let cgPoint = MenuBarGeometry.cgPoint(fromAppKit: mouseLoc, primaryScreenHeight: primaryHeight)
+                    let menuBarHeight = screen.frame.maxY - screen.visibleFrame.maxY
+                    let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+                    if MenuBarGeometry.isPointOverExpandedOverlay(
+                        cgPoint: cgPoint,
+                        in: windowList,
+                        minimumLayer: statusLayer,
+                        menuBarHeight: menuBarHeight
+                    ) {
+                        logger.debug("Skipping hover click: cursor is over an expanded overlay or notch panel.")
+                        return nil
+                    }
+                }
+            }
         }
 
         return (mouseLoc, screens)
-    }
-
-    private func isMenuAlreadyOpen() -> Bool {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        let popupLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
-        return MenuBarGeometry.hasVisiblePopupMenu(in: windowList, popupMenuLayer: popupLayer)
     }
 
     private func simulateClick(at nsLoc: CGPoint, screens: [ScreenMetrics]) {
@@ -350,8 +365,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let eventNumber = nextEventNumber
+        nextEventNumber += 1
         mouseDown.setIntegerValueField(.mouseEventClickState, value: 1)
+        mouseDown.setIntegerValueField(.mouseEventNumber, value: eventNumber)
         mouseUp.setIntegerValueField(.mouseEventClickState, value: 1)
+        mouseUp.setIntegerValueField(.mouseEventNumber, value: eventNumber)
 
         mouseDown.post(tap: .cghidEventTap)
         DispatchQueue.main.asyncAfter(deadline: .now() + Config.clickHoldDuration) {
