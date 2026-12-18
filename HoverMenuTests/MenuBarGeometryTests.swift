@@ -90,6 +90,20 @@ final class MenuBarGeometryTests: XCTestCase {
         XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: pending, pendingHoverLocation: nil))
         XCTAssertFalse(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 202, y: 962), pendingHoverLocation: pending))
         XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 203, y: 960), pendingHoverLocation: pending))
+
+        // With 4pt jitter radius on unmapped targets
+        XCTAssertFalse(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 203, y: 960), pendingHoverLocation: pending, jitterRadius: 4))
+        XCTAssertTrue(MenuBarGeometry.shouldResetHoverTimer(currentPoint: CGPoint(x: 204, y: 960), pendingHoverLocation: pending, jitterRadius: 4))
+
+        // Sweeping continuously inside the same known status item (e.g. 128px Clock) must NOT reset timer
+        let clock = MenuBarStatusItem(rect: CGRect(x: 1772, y: 0, width: 128, height: 38), isAppleItem: true, ownerPID: 1108)
+        XCTAssertFalse(MenuBarGeometry.shouldResetHoverTimer(
+            currentPoint: CGPoint(x: 1850, y: 1224),
+            pendingHoverLocation: CGPoint(x: 1785, y: 1224),
+            currentItem: clock,
+            pendingItem: clock,
+            jitterRadius: 4
+        ))
     }
 
     func testOpenMenuAndPopoverWindowsDetectsMenusAndPopoversWhileIgnoringFadingAndNotch() {
@@ -149,15 +163,38 @@ final class MenuBarGeometryTests: XCTestCase {
             bounds: CGRect(x: 1100, y: 38, width: 250, height: 180)
         )]
 
-        // Left side always skips when a menu is open
+        // Left side skips ONLY when a left-side popup menu is open (not when only a right-side menu/popover is open)
+        let leftOpen = [OpenMenuWindow(
+            windowID: 3,
+            ownerName: "Safari",
+            ownerPID: 300,
+            layer: 101,
+            bounds: CGRect(x: 120, y: 38, width: 220, height: 260)
+        )]
         XCTAssertTrue(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: leftOpen,
+            isInRightMenuBar: false,
+            isCursorOverAppleRightItem: false,
+            rightAreaMinX: 1064,
+            screenWidth: 1920
+        ))
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
             openMenus: appleOpen,
             isInRightMenuBar: false,
-            isCursorOverAppleRightItem: false
+            isCursorOverAppleRightItem: false,
+            rightAreaMinX: 1064,
+            screenWidth: 1920
+        ))
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: thirdPartyOpen,
+            isInRightMenuBar: false,
+            isCursorOverAppleRightItem: false,
+            rightAreaMinX: 1064,
+            screenWidth: 1920
         ))
 
-        // Right side: Apple open + hovering over Apple icon -> skip for native switching
-        XCTAssertTrue(MenuBarGeometry.shouldSkipClickForOpenMenus(
+        // Right side: Control Center / Apple open + hovering over another Apple icon (Wi-Fi/Battery/Clock) -> click to dismiss/switch
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
             openMenus: appleOpen,
             isInRightMenuBar: true,
             isCursorOverAppleRightItem: true
@@ -286,6 +323,17 @@ final class MenuBarGeometryTests: XCTestCase {
             minimumLayer: 25,
             menuBarHeight: 38
         ))
+        // Full-screen overlay >= statusLayer (e.g. YouTube fullscreen/Space backdrop) must not block clicks
+        let fullScreenOverlay: [[String: Any]] = [
+            [layerKey: 25, alphaKey: 1.0, boundsKey: ["X": 0.0, "Y": 0.0, "Width": 1920.0, "Height": 1243.0]]
+        ]
+        XCTAssertFalse(MenuBarGeometry.isPointOverExpandedOverlay(
+            cgPoint: CGPoint(x: 220, y: 18),
+            in: fullScreenOverlay,
+            minimumLayer: 25,
+            menuBarHeight: 38,
+            screenWidth: 1920
+        ))
     }
 
     func testScreenMetricsEdgeCasesAndNonNotchedRightMenuBar() {
@@ -332,7 +380,7 @@ final class MenuBarGeometryTests: XCTestCase {
             OpenMenuWindow(windowID: 2, ownerName: "MenuBarAgent", ownerPID: 200, layer: 101,
                            bounds: CGRect(x: 1600, y: 38, width: 200, height: 200))
         ]
-        XCTAssertTrue(MenuBarGeometry.shouldSkipClickForOpenMenus(
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
             openMenus: mixed,
             isInRightMenuBar: true,
             isCursorOverAppleRightItem: true
@@ -364,7 +412,17 @@ final class MenuBarGeometryTests: XCTestCase {
              boundsKey: ["X": 1520.0, "Y": 38.0, "Width": 380.0, "Height": 900.0]],
             // Ordinary left-side floating palette (must NOT be treated as right-side menu)
             [numberKey: 4, ownerKey: "Finder", pidKey: 801, layerKey: 3, alphaKey: 1.0,
-             boundsKey: ["X": 80.0, "Y": 45.0, "Width": 220.0, "Height": 300.0]]
+             boundsKey: ["X": 80.0, "Y": 45.0, "Width": 220.0, "Height": 300.0]],
+            // Floating utility panel on the lower-right or wide companion window (e.g. Ask Gemini) must be ignored
+            [numberKey: 5, ownerKey: "Gemini", pidKey: 802, layerKey: 3, alphaKey: 1.0,
+             boundsKey: ["X": 1480.0, "Y": 820.0, "Width": 380.0, "Height": 360.0]],
+            [numberKey: 6, ownerKey: "Gemini", pidKey: 802, layerKey: 3, alphaKey: 1.0,
+             boundsKey: ["X": 400.0, "Y": 50.0, "Width": 720.0, "Height": 300.0]],
+            // Notification banner toast (short height) or offscreen sliding drawer must NOT count as open Notification Center
+            [numberKey: 7, ownerKey: "Notification Center", pidKey: 799, layerKey: 23, alphaKey: 1.0,
+             boundsKey: ["X": 1540.0, "Y": 48.0, "Width": 340.0, "Height": 100.0]],
+            [numberKey: 8, ownerKey: "Notification Center", pidKey: 799, layerKey: 23, alphaKey: 1.0,
+             boundsKey: ["X": 1918.0, "Y": 38.0, "Width": 380.0, "Height": 900.0]]
         ]
 
         let open = MenuBarGeometry.openMenuAndPopoverWindows(
@@ -379,6 +437,62 @@ final class MenuBarGeometryTests: XCTestCase {
         )
 
         XCTAssertEqual(open.map(\.ownerName), ["Notes", "Notification Center"])
+    }
+
+    func testFadingWindowAndTopRightHotCornerDetection() {
+        let numberKey = kCGWindowNumber as String
+        let onscreenKey = kCGWindowIsOnscreen as String
+        let alphaKey = kCGWindowAlpha as String
+
+        let windows: [[String: Any]] = [
+            [numberKey: 10, onscreenKey: true, alphaKey: 0.55],
+            [numberKey: 11, onscreenKey: true, alphaKey: 0.12]
+        ]
+
+        XCTAssertTrue(MenuBarGeometry.isAnyWindowVisibleOrFading(windowIDs: [10], in: windows, minimumAlpha: 0.2))
+        XCTAssertFalse(MenuBarGeometry.isAnyWindowVisibleOrFading(windowIDs: [11], in: windows, minimumAlpha: 0.2))
+        XCTAssertFalse(MenuBarGeometry.isAnyWindowVisibleOrFading(windowIDs: [99], in: windows, minimumAlpha: 0.2))
+
+        let cgScreen = CGRect(x: 0, y: 0, width: 1920, height: 1243)
+        XCTAssertTrue(MenuBarGeometry.isPointInTopRightHotCorner(cgPoint: CGPoint(x: 1918, y: 2), screenFrameCG: cgScreen))
+        XCTAssertFalse(MenuBarGeometry.isPointInTopRightHotCorner(cgPoint: CGPoint(x: 1850, y: 18), screenFrameCG: cgScreen))
+
+        let ownerKey = kCGWindowOwnerName as String
+        let boundsKey = kCGWindowBounds as String
+        let slidingNC: [[String: Any]] = [
+            [ownerKey: "Notification Center", onscreenKey: true, alphaKey: 0.45,
+             boundsKey: ["X": 1700.0, "Y": 38.0, "Width": 220.0, "Height": 900.0]]
+        ]
+        XCTAssertTrue(MenuBarGeometry.hasVisibleNotificationCenterWindow(in: slidingNC, screenWidth: 1920))
+
+        let toastOnly: [[String: Any]] = [
+            [ownerKey: "Notification Center", onscreenKey: true, alphaKey: 1.0,
+             boundsKey: ["X": 1540.0, "Y": 48.0, "Width": 340.0, "Height": 100.0]]
+        ]
+        XCTAssertFalse(MenuBarGeometry.hasVisibleNotificationCenterWindow(in: toastOnly, screenWidth: 1920))
+    }
+
+    func testStatusItemVerticalPaddingAndHorizontalOverlapDisambiguation() {
+        let lmStudio = MenuBarStatusItem(rect: CGRect(x: 1450, y: 7, width: 40, height: 24), isAppleItem: false, ownerPID: 10)
+        let sparkle = MenuBarStatusItem(rect: CGRect(x: 1488, y: 7, width: 34.5, height: 24), isAppleItem: false, ownerPID: 11)
+        let items = [lmStudio, sparkle]
+
+        // Cursor in top padding (y=2) over Sparkle matches Sparkle horizontally when vertical tolerance is enabled
+        XCTAssertNil(MenuBarGeometry.statusItem(at: CGPoint(x: 1505, y: 2), in: items))
+        XCTAssertEqual(
+            MenuBarGeometry.statusItem(at: CGPoint(x: 1505, y: 2), in: items, allowVerticalMenuBarTolerance: true),
+            sparkle
+        )
+
+        // 2px horizontal overlap [1488..1490] picks nearest midX instead of first array item
+        XCTAssertEqual(
+            MenuBarGeometry.statusItem(at: CGPoint(x: 1489, y: 19), in: items, allowVerticalMenuBarTolerance: true),
+            sparkle
+        )
+        XCTAssertEqual(
+            MenuBarGeometry.statusItem(at: CGPoint(x: 1487, y: 19), in: items, allowVerticalMenuBarTolerance: true),
+            lmStudio
+        )
     }
 
     func testBug2ScreenSharingPillVsAntigravityBoundaryAndTightGap() {
@@ -454,6 +568,21 @@ final class MenuBarGeometryTests: XCTestCase {
             isInRightMenuBar: true,
             isCursorOverAppleRightItem: true,
             isCursorOverClockItem: false
+        ))
+
+        // Control Center open -> hovering Clock allows click so Control Center dismisses and Clock opens Notification Center
+        let controlCenterOpen = [OpenMenuWindow(
+            windowID: 51,
+            ownerName: "Control Center",
+            ownerPID: 1108,
+            layer: 25,
+            bounds: CGRect(x: 1500, y: 38, width: 320, height: 420)
+        )]
+        XCTAssertFalse(MenuBarGeometry.shouldSkipClickForOpenMenus(
+            openMenus: controlCenterOpen,
+            isInRightMenuBar: true,
+            isCursorOverAppleRightItem: true,
+            isCursorOverClockItem: true
         ))
     }
 }

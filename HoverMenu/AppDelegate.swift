@@ -6,17 +6,23 @@ import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum Config {
-        static let hoverDelay: TimeInterval = 0.09
+        static let hoverDelay: TimeInterval = 0.11
+        static let scrubHoverDelay: TimeInterval = 0.025
         static let hoverTimerTolerance: TimeInterval = 0.002
-        static let clickHoldDuration: TimeInterval = 0.008
-        static let switchFollowUpDelay: TimeInterval = 0.055
-        static let maxSwitchWaitAttempts = 5
-        static let postClickVerifyDelay: TimeInterval = 0.14
-        static let hoverJitterRadius: CGFloat = 3
+        static let clickHoldDuration: TimeInterval = 0.012
+        static let switchFollowUpDelay: TimeInterval = 0.025
+        static let maxSwitchWaitAttempts = 16
+        static let postClickVerifyDelay: TimeInterval = 0.09
+        static let hoverJitterRadius: CGFloat = 4
         static let followUpCancelDistance: CGFloat = 12
+        static let unmappedFollowUpCancelDistance: CGFloat = 26
         static let retriggerDistance: CGFloat = 10
+        static let stationaryShiftGuardRadius: CGFloat = 6
+        static let clockToggleCooldown: TimeInterval = 0.65
+        static let fadeWaitMinimumAlpha: Double = 0.45
+        static let hotCornerExclusionSize: CGFloat = 6
         static let permissionPollInterval: TimeInterval = 1.0
-        static let statusItemCacheTTL: TimeInterval = 0.4
+        static let statusItemCacheTTL: TimeInterval = 0.25
         static let relaunchArg = "--relaunched-after-ax"
     }
 
@@ -37,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var accessibilityObserver: NSObjectProtocol?
     private var accessibilityCheckWorkItem: DispatchWorkItem?
     private var hasHandledAccessibilityTransition = false
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
@@ -53,6 +60,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cachedStatusItems: [MenuBarStatusItem] = []
     private var cachedStatusItemsTimestamp: TimeInterval = 0
     private var isRefreshingStatusItems = false
+    private var isRightBarScrubActive = false
+    private var interactionGeneration: UInt64 = 0
+    private var clockToggleCooldownUntil: TimeInterval = 0
+    private var suppressStationaryRetriggerOrigin: CGPoint?
+    private var lastObservedOpenMenuWindowIDs: Set<CGWindowID> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Avoid prompting for Accessibility or registering Login Items when hosted by XCTest.
@@ -61,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         terminateDuplicateInstances()
         setupStatusItem()
+        observeWorkspaceTransitions()
         registerLaunchAtLoginIfNeeded()
         requestAccessibilityAndStartMonitoring()
     }
@@ -69,8 +82,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelPendingHover()
         cancelFollowUpClick()
         cancelPostClickVerify()
+        stopWorkspaceObservers()
         stopPermissionObservers()
         stopMonitoring()
+    }
+
+    private func observeWorkspaceTransitions() {
+        let notificationCenter = NSWorkspace.shared.notificationCenter
+        let appObserver = notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleWorkspaceOrSpaceChange()
+        }
+        let spaceObserver = notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleWorkspaceOrSpaceChange()
+        }
+        workspaceObservers = [appObserver, spaceObserver]
+    }
+
+    private func stopWorkspaceObservers() {
+        let notificationCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            notificationCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private func handleWorkspaceOrSpaceChange() {
+        interactionGeneration &+= 1
+        invalidateStatusItemsCache()
+        isRightBarScrubActive = false
+        clockToggleCooldownUntil = 0
+        suppressStationaryRetriggerOrigin = nil
+        lastObservedOpenMenuWindowIDs.removeAll()
+        clearLastTrigger()
+        cancelPendingHover()
+        cancelFollowUpClick()
+        cancelPostClickVerify()
+        if isHoverEnabled {
+            refreshStatusItemsIfNeeded(force: true)
+        }
     }
 
     // MARK: - Single Instance
@@ -137,6 +194,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isHoverEnabled {
             beginLowLatencyActivityIfNeeded()
         } else {
+            interactionGeneration &+= 1
+            isRightBarScrubActive = false
+            clockToggleCooldownUntil = 0
+            suppressStationaryRetriggerOrigin = nil
             cancelPendingHover()
             cancelFollowUpClick()
             cancelPostClickVerify()
@@ -372,23 +433,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mouseLoc = NSEvent.mouseLocation
         let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
 
-        guard let screen = MenuBarGeometry.screenContaining(point: mouseLoc, screens: screens),
+        guard let screen = effectiveScreenMetrics(containing: mouseLoc, screens: screens),
               MenuBarGeometry.isPointInMenuBar(mouseLoc, screen: screen) else {
+            interactionGeneration &+= 1
+            isRightBarScrubActive = false
+            clockToggleCooldownUntil = 0
+            suppressStationaryRetriggerOrigin = nil
             clearLastTrigger()
             cancelPendingHover()
             cancelFollowUpClick()
+            cancelPostClickVerify()
             return
+        }
+
+        if let stationaryOrigin = suppressStationaryRetriggerOrigin,
+           !MenuBarGeometry.isWithinRadius(mouseLoc, stationaryOrigin, radius: Config.stationaryShiftGuardRadius) {
+            suppressStationaryRetriggerOrigin = nil
         }
 
         let isInRight = MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen)
         let cgPoint = cgPointFromAppKit(mouseLoc, screens: screens)
         let currentItem = isInRight ? rightStatusItem(at: cgPoint, allowRefresh: true) : nil
 
+        if currentItem != nil && !isClockItem(currentItem, screenWidth: screen.frame.width) {
+            clockToggleCooldownUntil = 0
+        }
+
         // Preserve an active follow-up switch check while the cursor remains on the same target item/spot.
         if followUpTimer != nil, !shouldCancelFollowUp(currentLoc: mouseLoc, currentItem: currentItem) {
             return
         }
-        cancelFollowUpClick()
+        let stayedOnTriggeredItem = (lastTriggeredItem != nil && currentItem == lastTriggeredItem)
+        if followUpTimer != nil || (currentItem != pendingHoverItem && !stayedOnTriggeredItem) {
+            interactionGeneration &+= 1
+            cancelFollowUpClick()
+            cancelPostClickVerify()
+        }
 
         guard let evaluation = evaluateMenuBarTarget(
             mouseLoc: mouseLoc,
@@ -413,26 +493,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        scheduleHoverTimer(at: evaluation.location, item: evaluation.statusItem)
+        let delay = (isInRight && isRightBarScrubActive) ? Config.scrubHoverDelay : Config.hoverDelay
+        scheduleHoverTimer(at: evaluation.location, item: evaluation.statusItem, delay: delay)
     }
 
     private func shouldCancelFollowUp(currentLoc: CGPoint, currentItem: MenuBarStatusItem?) -> Bool {
-        if let targetItem = followUpTargetItem, let currentItem {
-            return currentItem != targetItem
+        if followUpTargetItem != currentItem {
+            return true
+        }
+        if followUpTargetItem != nil {
+            return false
         }
         guard let origin = followUpOriginLocation else {
             return true
         }
-        return !MenuBarGeometry.isWithinRadius(currentLoc, origin, radius: Config.followUpCancelDistance)
+        return !MenuBarGeometry.isWithinRadius(currentLoc, origin, radius: Config.unmappedFollowUpCancelDistance)
     }
 
-    private func scheduleHoverTimer(at location: CGPoint, item: MenuBarStatusItem?) {
+    private func scheduleHoverTimer(at location: CGPoint, item: MenuBarStatusItem?, delay: TimeInterval = Config.hoverDelay) {
         cancelPendingHover()
         pendingHoverLocation = location
         pendingHoverItem = item
+        let generation = interactionGeneration
 
-        let timer = Timer(timeInterval: Config.hoverDelay, repeats: false) { [weak self] _ in
-            self?.triggerHoverClickIfEligible()
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.triggerHoverClickIfEligible(expectedGeneration: generation)
         }
         timer.tolerance = Config.hoverTimerTolerance
         RunLoop.main.add(timer, forMode: .common)
@@ -463,19 +548,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastTriggeredItem = nil
     }
 
-    private func triggerHoverClickIfEligible() {
+    private func triggerHoverClickIfEligible(expectedGeneration: UInt64) {
         let expectedItem = pendingHoverItem
         hoverTimer = nil
         pendingHoverLocation = nil
         pendingHoverItem = nil
 
-        guard isHoverEnabled, NSEvent.pressedMouseButtons == 0 else {
+        guard expectedGeneration == interactionGeneration,
+              isHoverEnabled,
+              NSEvent.pressedMouseButtons == 0 else {
             return
         }
 
         let liveLoc = NSEvent.mouseLocation
         let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
-        guard let screen = MenuBarGeometry.screenContaining(point: liveLoc, screens: screens),
+        guard let screen = effectiveScreenMetrics(containing: liveLoc, screens: screens),
               MenuBarGeometry.isPointInMenuBar(liveLoc, screen: screen) else {
             clearLastTrigger()
             return
@@ -483,11 +570,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let isInRight = MenuBarGeometry.isPointInRightMenuBar(liveLoc, screen: screen)
         let cgPoint = cgPointFromAppKit(liveLoc, screens: screens)
-        let liveItem = isInRight ? rightStatusItem(at: cgPoint, allowRefresh: true) : nil
+        if isInRight {
+            refreshStatusItemsSynchronouslyIfNeeded(maxAge: 0.6)
+        }
+        let liveItem = isInRight ? rightStatusItem(at: cgPoint, allowRefresh: false) : nil
 
-        // If the cursor moved onto a different item right as the timer fired, reschedule for the new item.
+        // If the cursor moved onto a different item right as the timer fired, reschedule cleanly for the new item.
         if let expectedItem, liveItem != expectedItem {
-            scheduleHoverTimer(at: liveLoc, item: liveItem)
+            interactionGeneration &+= 1
+            let delay = (isInRight && isRightBarScrubActive) ? Config.scrubHoverDelay : Config.hoverDelay
+            scheduleHoverTimer(at: liveLoc, item: liveItem, delay: delay)
             return
         }
 
@@ -505,17 +597,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         simulateClick(at: evaluation.location, screens: evaluation.screens)
         lastTriggerLocation = evaluation.location
         lastTriggeredItem = evaluation.statusItem
+        if isInRight {
+            isRightBarScrubActive = true
+        }
+        let targetIsClock = isClockItem(evaluation.statusItem, screenWidth: screen.frame.width)
 
         if !evaluation.openMenuWindowIDs.isEmpty {
             scheduleFollowUpOpenCheck(
                 at: evaluation.location,
                 targetItem: evaluation.statusItem,
                 previousWindowIDs: evaluation.openMenuWindowIDs,
-                remainingAttempts: Config.maxSwitchWaitAttempts
+                remainingAttempts: Config.maxSwitchWaitAttempts,
+                generation: expectedGeneration
             )
-        } else if evaluation.statusItem == nil {
-            // Only clear unknown-target triggers when nothing opens, never known item rects (e.g. the Clock).
-            schedulePostClickVerify(expectedLocation: evaluation.location)
+        } else if targetIsClock {
+            clockToggleCooldownUntil = ProcessInfo.processInfo.systemUptime + Config.clockToggleCooldown
+        } else {
+            schedulePostClickVerify(
+                expectedLocation: evaluation.location,
+                expectedItem: evaluation.statusItem,
+                allowRecoveryRetry: false,
+                generation: expectedGeneration
+            )
         }
     }
 
@@ -523,7 +626,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         at originLocation: CGPoint,
         targetItem: MenuBarStatusItem?,
         previousWindowIDs: Set<CGWindowID>,
-        remainingAttempts: Int
+        remainingAttempts: Int,
+        generation: UInt64
     ) {
         cancelFollowUpClick()
         followUpOriginLocation = originLocation
@@ -534,7 +638,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 originLocation: originLocation,
                 targetItem: targetItem,
                 previousWindowIDs: previousWindowIDs,
-                remainingAttempts: remainingAttempts
+                remainingAttempts: remainingAttempts,
+                generation: generation
             )
         }
         timer.tolerance = Config.hoverTimerTolerance
@@ -546,11 +651,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         originLocation: CGPoint,
         targetItem: MenuBarStatusItem?,
         previousWindowIDs: Set<CGWindowID>,
-        remainingAttempts: Int
+        remainingAttempts: Int,
+        generation: UInt64
     ) {
         followUpTimer = nil
 
-        guard isHoverEnabled,
+        guard generation == interactionGeneration,
+              isHoverEnabled,
               NSEvent.pressedMouseButtons == 0 else {
             cancelFollowUpClick()
             return
@@ -558,7 +665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let currentLoc = NSEvent.mouseLocation
         let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
-        guard let screen = MenuBarGeometry.screenContaining(point: currentLoc, screens: screens),
+        guard let screen = effectiveScreenMetrics(containing: currentLoc, screens: screens),
               MenuBarGeometry.isPointInMenuBar(currentLoc, screen: screen) else {
             cancelFollowUpClick()
             return
@@ -566,16 +673,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let isInRight = MenuBarGeometry.isPointInRightMenuBar(currentLoc, screen: screen)
         let cgPoint = cgPointFromAppKit(currentLoc, screens: screens)
+        if isInRight {
+            refreshStatusItemsSynchronouslyIfNeeded(maxAge: 0.6)
+        }
         let currentItem = isInRight ? rightStatusItem(at: cgPoint, allowRefresh: false) : nil
 
         let stillOnSameTarget: Bool
-        if let targetItem, let currentItem {
-            stillOnSameTarget = (targetItem == currentItem)
+        if targetItem != currentItem {
+            stillOnSameTarget = false
+        } else if targetItem != nil {
+            stillOnSameTarget = true
         } else {
             stillOnSameTarget = MenuBarGeometry.isWithinRadius(
                 currentLoc,
                 originLocation,
-                radius: Config.followUpCancelDistance
+                radius: Config.unmappedFollowUpCancelDistance
             )
         }
         guard stillOnSameTarget else {
@@ -583,23 +695,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let openMenus = currentOpenMenus(for: screen)
-        let decision = MenuBarGeometry.followUpDecision(
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let windowList = (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]) ?? []
+        let openMenus = MenuBarGeometry.openMenuAndPopoverWindows(
+            in: windowList,
+            popupMenuLayer: Int(CGWindowLevelForKey(.popUpMenuWindow)),
+            statusLayer: Int(CGWindowLevelForKey(.statusWindow)),
+            menuBarHeight: screen.menuBarHeight,
+            screenWidth: screen.frame.width,
+            rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
+            notchGapHorizontalRange: screen.notchGapHorizontalRange
+        )
+        var decision = MenuBarGeometry.followUpDecision(
             openMenus: openMenus,
             previousWindowIDs: previousWindowIDs,
             remainingWaitAttempts: remainingAttempts
         )
+        if decision == .openNow,
+           remainingAttempts > 0,
+           MenuBarGeometry.isAnyWindowVisibleOrFading(
+               windowIDs: previousWindowIDs,
+               in: windowList,
+               minimumAlpha: Config.fadeWaitMinimumAlpha
+           ) {
+            decision = .waitForPreviousMenuToClose
+        }
 
         switch decision {
         case .openNow:
             cancelFollowUpClick()
             logger.debug("Follow-up opening click after previous menu closed.")
             simulateClick(at: currentLoc, screens: screens)
-            lastTriggerLocation = currentLoc
-            lastTriggeredItem = currentItem ?? targetItem
-            if lastTriggeredItem == nil {
-                schedulePostClickVerify(expectedLocation: currentLoc)
+            if isInRight {
+                isRightBarScrubActive = true
             }
+            let triggeredItem = currentItem ?? targetItem
+            lastTriggerLocation = currentLoc
+            lastTriggeredItem = triggeredItem
+            if isClockItem(triggeredItem, screenWidth: screen.frame.width) {
+                clockToggleCooldownUntil = ProcessInfo.processInfo.systemUptime + Config.clockToggleCooldown
+            }
+            schedulePostClickVerify(
+                expectedLocation: currentLoc,
+                expectedItem: triggeredItem,
+                allowRecoveryRetry: true,
+                generation: generation
+            )
 
         case .waitForPreviousMenuToClose:
             logger.debug("Follow-up waiting for previous menu to close (remaining=\(remainingAttempts, privacy: .public)).")
@@ -607,35 +748,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 at: originLocation,
                 targetItem: targetItem,
                 previousWindowIDs: previousWindowIDs,
-                remainingAttempts: remainingAttempts - 1
+                remainingAttempts: remainingAttempts - 1,
+                generation: generation
             )
 
         case .abort:
             cancelFollowUpClick()
-            if openMenus.isEmpty, targetItem == nil, lastTriggerLocation == originLocation {
+            if openMenus.isEmpty,
+               !isClockItem(targetItem, screenWidth: screen.frame.width),
+               lastTriggerLocation == originLocation {
                 clearLastTrigger()
             }
         }
     }
 
-    private func schedulePostClickVerify(expectedLocation: CGPoint) {
+    private func isClockItem(_ item: MenuBarStatusItem?, screenWidth: CGFloat) -> Bool {
+        item.map { MenuBarGeometry.isClockStatusItem($0, screenWidth: screenWidth) } ?? false
+    }
+
+    private func schedulePostClickVerify(
+        expectedLocation: CGPoint,
+        expectedItem: MenuBarStatusItem?,
+        allowRecoveryRetry: Bool,
+        generation: UInt64
+    ) {
         cancelPostClickVerify()
         let timer = Timer(timeInterval: Config.postClickVerifyDelay, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.postClickVerifyTimer = nil
 
-            guard self.lastTriggeredItem == nil, self.lastTriggerLocation == expectedLocation else {
+            guard generation == self.interactionGeneration,
+                  self.isHoverEnabled,
+                  NSEvent.pressedMouseButtons == 0,
+                  self.lastTriggeredItem == expectedItem,
+                  self.lastTriggerLocation == expectedLocation else {
                 return
             }
 
             let currentLoc = NSEvent.mouseLocation
             let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
-            guard let screen = MenuBarGeometry.screenContaining(point: currentLoc, screens: screens),
+            guard let screen = self.effectiveScreenMetrics(containing: currentLoc, screens: screens),
                   MenuBarGeometry.isPointInMenuBar(currentLoc, screen: screen) else {
                 return
             }
 
-            if self.currentOpenMenus(for: screen).isEmpty {
+            let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+            let windowList = (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]) ?? []
+            let openMenus = MenuBarGeometry.openMenuAndPopoverWindows(
+                in: windowList,
+                popupMenuLayer: Int(CGWindowLevelForKey(.popUpMenuWindow)),
+                statusLayer: Int(CGWindowLevelForKey(.statusWindow)),
+                menuBarHeight: screen.menuBarHeight,
+                screenWidth: screen.frame.width,
+                rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
+                notchGapHorizontalRange: screen.notchGapHorizontalRange
+            )
+            guard openMenus.isEmpty else {
+                return
+            }
+
+            let isInRight = MenuBarGeometry.isPointInRightMenuBar(currentLoc, screen: screen)
+            let cgPoint = self.cgPointFromAppKit(currentLoc, screens: screens)
+            if isInRight {
+                self.refreshStatusItemsSynchronouslyIfNeeded(maxAge: 0.6)
+            }
+            let currentItem = isInRight ? self.rightStatusItem(at: cgPoint, allowRefresh: false) : nil
+            let effectiveItem = currentItem ?? expectedItem
+            let targetIsClock = self.isClockItem(effectiveItem, screenWidth: screen.frame.width)
+
+            // Never toggle Clock a second time if Notification Center is already sliding into view.
+            if targetIsClock,
+               MenuBarGeometry.hasVisibleNotificationCenterWindow(
+                   in: windowList,
+                   screenWidth: screen.frame.width
+               ) {
+                return
+            }
+
+            let stillSameTarget: Bool
+            if let expectedItem, let currentItem {
+                stillSameTarget = (expectedItem == currentItem)
+            } else if expectedItem == nil && currentItem == nil {
+                stillSameTarget = MenuBarGeometry.isWithinRadius(
+                    currentLoc,
+                    expectedLocation,
+                    radius: Config.unmappedFollowUpCancelDistance
+                )
+            } else {
+                stillSameTarget = false
+            }
+
+            if allowRecoveryRetry, stillSameTarget {
+                self.logger.debug("Retrying hover click after previous menu teardown swallowed follow-up.")
+                self.simulateClick(at: currentLoc, screens: screens)
+                self.lastTriggerLocation = currentLoc
+                self.lastTriggeredItem = effectiveItem
+                if targetIsClock {
+                    self.clockToggleCooldownUntil = ProcessInfo.processInfo.systemUptime + Config.clockToggleCooldown
+                }
+            } else if !targetIsClock {
                 self.clearLastTrigger()
                 self.logger.debug("Cleared lastTriggerLocation: no menu opened after click.")
             }
@@ -680,8 +891,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
 
+        if let stationaryOrigin = suppressStationaryRetriggerOrigin,
+           MenuBarGeometry.isWithinRadius(mouseLoc, stationaryOrigin, radius: Config.stationaryShiftGuardRadius) {
+            return nil
+        }
+
+        let isInRight = MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen)
+        if isClockItem(currentItem, screenWidth: screen.frame.width),
+           ProcessInfo.processInfo.systemUptime < clockToggleCooldownUntil {
+            return nil
+        }
+        if isInRight,
+           let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens) {
+            let screenFrameCG = CGRect(
+                x: screen.frame.minX,
+                y: primaryHeight - screen.frame.maxY,
+                width: screen.frame.width,
+                height: screen.frame.height
+            )
+            if MenuBarGeometry.isPointInTopRightHotCorner(
+                cgPoint: cgPoint,
+                screenFrameCG: screenFrameCG,
+                cornerSize: Config.hotCornerExclusionSize
+            ) {
+                return nil
+            }
+        }
+
         if currentItem == nil,
-           MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen),
+           isInRight,
+           isStatusItemsCacheFresh(maxAge: Config.statusItemCacheTTL),
            MenuBarGeometry.isPointInTightGapBetweenStatusItems(cgPoint, in: cachedStatusItems) {
             if checkWindowState {
                 logger.debug("Skipping hover: cursor in tight inter-icon gap.")
@@ -732,6 +971,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
             notchGapHorizontalRange: screen.notchGapHorizontalRange
         )
+        let openMenuIDs = Set(openMenus.map(\.windowID))
+        if openMenuIDs != lastObservedOpenMenuWindowIDs {
+            lastObservedOpenMenuWindowIDs = openMenuIDs
+            refreshStatusItemsIfNeeded(force: true)
+        }
 
         if !openMenus.isEmpty {
             let isInRight = MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen)
@@ -743,7 +987,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 openMenus: openMenus,
                 isInRightMenuBar: isInRight,
                 isCursorOverAppleRightItem: isOverAppleRight,
-                isCursorOverClockItem: isOverClock
+                isCursorOverClockItem: isOverClock,
+                rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
+                screenWidth: screen.frame.width
             ) {
                 logger.debug("Skipping hover click: native hover-switching active.")
                 return nil
@@ -755,6 +1001,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             in: windowList,
             minimumLayer: statusLayer,
             menuBarHeight: screen.menuBarHeight,
+            screenWidth: screen.frame.width,
             ignoringWindowIDs: Set(openMenus.map(\.windowID))
         ) {
             logger.debug("Skipping hover click: cursor is over an expanded overlay or notch panel.")
@@ -771,23 +1018,112 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Status Item Geometry (AXExtrasMenuBar)
 
+    private func effectiveScreenMetrics(containing point: CGPoint, screens: [ScreenMetrics]) -> ScreenMetrics? {
+        guard let screen = MenuBarGeometry.screenContaining(point: point, screens: screens) else {
+            return nil
+        }
+        if screen.menuBarHeight > 0 || point.y < screen.frame.maxY - 60 {
+            return screen
+        }
+
+        // In macOS Full Screen mode, an auto-revealed menu bar appears as a Window Server strip
+        // even before NSScreen.visibleFrame updates.
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]],
+              let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens) else {
+            return screen
+        }
+
+        let cgScreenTopY = primaryHeight - screen.frame.maxY
+        let layerKey = kCGWindowLayer as String
+        let boundsKey = kCGWindowBounds as String
+        let ownerKey = kCGWindowOwnerName as String
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+
+        for info in windowList {
+            guard let owner = info[ownerKey] as? String,
+                  owner == "Window Server",
+                  let layer = info[layerKey] as? Int,
+                  layer >= statusLayer - 2,
+                  layer <= statusLayer,
+                  let boundsDict = info[boundsKey] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.height >= 20,
+                  rect.height <= 60,
+                  rect.width >= screen.frame.width * 0.5,
+                  abs(rect.minY - cgScreenTopY) <= 4,
+                  abs(rect.minX - screen.frame.minX) <= 4 else {
+                continue
+            }
+            let adjustedVisible = CGRect(
+                x: screen.visibleFrame.minX,
+                y: screen.visibleFrame.minY,
+                width: screen.visibleFrame.width,
+                height: max(0, (screen.frame.maxY - rect.height) - screen.visibleFrame.minY)
+            )
+            return ScreenMetrics(
+                frame: screen.frame,
+                visibleFrame: adjustedVisible,
+                auxiliaryTopLeftArea: screen.auxiliaryTopLeftArea,
+                auxiliaryTopRightArea: screen.auxiliaryTopRightArea
+            )
+        }
+        return screen
+    }
+
     private func cgPointFromAppKit(_ nsLoc: CGPoint, screens: [ScreenMetrics]) -> CGPoint {
         let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens)
             ?? CGDisplayBounds(CGMainDisplayID()).height
         return MenuBarGeometry.cgPoint(fromAppKit: nsLoc, primaryScreenHeight: primaryHeight)
     }
 
+    private func invalidateStatusItemsCache() {
+        cachedStatusItemsTimestamp = 0
+    }
+
+    private func isStatusItemsCacheFresh(maxAge: TimeInterval) -> Bool {
+        cachedStatusItemsTimestamp > 0 &&
+            (ProcessInfo.processInfo.systemUptime - cachedStatusItemsTimestamp) <= maxAge
+    }
+
+    private func applyRefreshedStatusItems(_ items: [MenuBarStatusItem]) {
+        cachedStatusItems = items
+        cachedStatusItemsTimestamp = ProcessInfo.processInfo.systemUptime
+        isRefreshingStatusItems = false
+        if let prevItem = lastTriggeredItem, !items.contains(prevItem) {
+            if let resizedSameItem = items.first(where: {
+                $0.ownerPID == prevItem.ownerPID &&
+                abs($0.rect.midX - prevItem.rect.midX) < 12 &&
+                abs($0.rect.minY - prevItem.rect.minY) < 8
+            }) {
+                lastTriggeredItem = resizedSameItem
+            } else {
+                if followUpTimer == nil {
+                    let currentLoc = NSEvent.mouseLocation
+                    if let lastLoc = lastTriggerLocation,
+                       MenuBarGeometry.isWithinRadius(currentLoc, lastLoc, radius: Config.retriggerDistance) {
+                        suppressStationaryRetriggerOrigin = currentLoc
+                    }
+                }
+                lastTriggeredItem = nil
+            }
+        }
+    }
+
     private func rightStatusItem(at cgPoint: CGPoint, allowRefresh: Bool) -> MenuBarStatusItem? {
         if allowRefresh {
             refreshStatusItemsIfNeeded(force: false)
         }
-        return MenuBarGeometry.statusItem(at: cgPoint, in: cachedStatusItems)
+        return MenuBarGeometry.statusItem(
+            at: cgPoint,
+            in: cachedStatusItems,
+            allowVerticalMenuBarTolerance: true
+        )
     }
 
     private func refreshStatusItemsIfNeeded(force: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let ttl = force ? 0.15 : Config.statusItemCacheTTL
-        guard !isRefreshingStatusItems, now - cachedStatusItemsTimestamp > ttl else {
+        let ttl = force ? 0.05 : Config.statusItemCacheTTL
+        guard !isRefreshingStatusItems, !isStatusItemsCacheFresh(maxAge: ttl) else {
             return
         }
         isRefreshingStatusItems = true
@@ -796,11 +1132,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let items = Self.queryRightSideStatusItems(excludingPID: currentPID)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.cachedStatusItems = items
-                self.cachedStatusItemsTimestamp = ProcessInfo.processInfo.systemUptime
-                self.isRefreshingStatusItems = false
+                self.applyRefreshedStatusItems(items)
             }
         }
+    }
+
+    private func refreshStatusItemsSynchronouslyIfNeeded(maxAge: TimeInterval) {
+        guard !isStatusItemsCacheFresh(maxAge: maxAge) else {
+            return
+        }
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let items = statusItemQueryQueue.sync {
+            Self.queryRightSideStatusItems(excludingPID: currentPID)
+        }
+        applyRefreshedStatusItems(items)
     }
 
     private static func queryRightSideStatusItems(excludingPID currentPID: pid_t) -> [MenuBarStatusItem] {
@@ -828,6 +1173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static func queryExtrasMenuBarItems(for pid: pid_t, isAppleItem: Bool) -> [MenuBarStatusItem] {
         let appAX = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAX, 0.05)
         var extrasBar: AnyObject?
         guard AXUIElementCopyAttributeValue(appAX, kAXExtrasMenuBarAttribute as CFString, &extrasBar) == .success,
               let barElement = extrasBar else {
@@ -901,6 +1247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Config.clickHoldDuration) {
             mouseUp.post(tap: .cghidEventTap)
         }
+        refreshStatusItemsIfNeeded(force: true)
         logger.debug("Click posted at (\(cgLoc.x, privacy: .public), \(cgLoc.y, privacy: .public)).")
     }
 }

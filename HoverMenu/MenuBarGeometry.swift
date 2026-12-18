@@ -145,8 +145,29 @@ enum MenuBarGeometry {
     }
 
     /// Finds the status bar item containing `cgPoint`, if one is known.
-    static func statusItem(at cgPoint: CGPoint, in items: [MenuBarStatusItem]) -> MenuBarStatusItem? {
-        items.first { rectContainsInclusive($0.rect, point: cgPoint) }
+    /// When `allowVerticalMenuBarTolerance` is `true`, points within the menu bar's vertical
+    /// top/bottom padding of a shorter third-party status item (e.g. 24pt item inside a 38pt bar)
+    /// also match horizontally, and overlapping adjacent items break ties by closest `midX`.
+    static func statusItem(
+        at cgPoint: CGPoint,
+        in items: [MenuBarStatusItem],
+        allowVerticalMenuBarTolerance: Bool = false
+    ) -> MenuBarStatusItem? {
+        let exactMatches = items.filter { rectContainsInclusive($0.rect, point: cgPoint) }
+        if !exactMatches.isEmpty {
+            return exactMatches.min(by: { abs($0.rect.midX - cgPoint.x) < abs($1.rect.midX - cgPoint.x) })
+        }
+
+        guard allowVerticalMenuBarTolerance else {
+            return nil
+        }
+
+        let horizontalMatches = items.filter { item in
+            cgPoint.x >= item.rect.minX &&
+            cgPoint.x <= item.rect.maxX &&
+            abs(cgPoint.y - item.rect.midY) <= max(item.rect.height, 44) * 0.5
+        }
+        return horizontalMatches.min(by: { abs($0.rect.midX - cgPoint.x) < abs($1.rect.midX - cgPoint.x) })
     }
 
     /// Returns `true` when `cgPoint` sits inside a tight inter-icon gap (at most `maxGapWidth` wide)
@@ -215,8 +236,8 @@ enum MenuBarGeometry {
         )
     }
 
-    /// Keeps an active hover timer running across small hand/trackpad jitter,
-    /// resetting immediately if the cursor moves into a different status item or beyond `jitterRadius`.
+    /// Keeps an active hover timer running while the cursor stays inside the same known status item,
+    /// resetting immediately when switching items or moving beyond `jitterRadius` on unmapped regions.
     static func shouldResetHoverTimer(
         currentPoint: CGPoint,
         pendingHoverLocation: CGPoint?,
@@ -226,6 +247,9 @@ enum MenuBarGeometry {
     ) -> Bool {
         if currentItem != pendingItem {
             return true
+        }
+        if currentItem != nil {
+            return false
         }
         guard let pendingLoc = pendingHoverLocation else {
             return true
@@ -263,7 +287,11 @@ enum MenuBarGeometry {
                 continue
             }
 
-            if let alpha = info[alphaKey] as? Double, alpha < 0.95 {
+            let alpha = (info[alphaKey] as? Double) ?? 1.0
+            let ownerName = (info[ownerKey] as? String) ?? ""
+            let isNotificationCenter = notificationCenterOwnerNames.contains(ownerName)
+            let minimumAlpha = isNotificationCenter ? 0.5 : 0.95
+            if alpha < minimumAlpha {
                 continue
             }
 
@@ -273,31 +301,40 @@ enum MenuBarGeometry {
                 continue
             }
 
+            // Exclude drawers that have already slid off the horizontal screen bounds during dismissal.
+            if screenWidth > 0 && (rect.minX >= screenWidth - 2 || rect.maxX <= 2) {
+                continue
+            }
+
             // Exclude full-screen system backdrops (such as Notification Center's full-display host window).
             if screenWidth > 0 && rect.width >= screenWidth * 0.9 && rect.height > menuBarHeight + 4 {
                 continue
             }
 
-            let ownerName = (info[ownerKey] as? String) ?? ""
             let isPopupMenu = layer == popupMenuLayer
-            let isStatusAnchoredPopover = layer >= statusLayer &&
+            let isStatusAnchoredPopover = !isNotificationCenter &&
+                                          layer >= statusLayer &&
                                           layer <= popupMenuLayer + 5 &&
                                           rect.height > menuBarHeight + 4 &&
                                           rect.minY <= menuBarHeight + 40
 
             let isRightEdgeAnchoredFloat: Bool
-            if layer >= floatingLayer && layer < statusLayer &&
+            if !isNotificationCenter &&
+               layer >= floatingLayer && layer < statusLayer &&
                rect.height > menuBarHeight + 4 &&
                rect.minY >= menuBarHeight - 8 &&
-               rect.minY <= menuBarHeight + 40 {
-                let anchoredRight = rightAreaMinX.map { rect.maxX >= $0 } ?? true
+               rect.minY <= menuBarHeight + 24 &&
+               (screenWidth <= 0 || rect.width <= 600) {
+                let rightThresholdX = rightAreaMinX ?? (screenWidth > 0 ? screenWidth * 0.5 : 0)
+                let anchoredRight = rect.midX >= rightThresholdX - 80
                 isRightEdgeAnchoredFloat = anchoredRight || appleMenuOwnerNames.contains(ownerName)
             } else {
                 isRightEdgeAnchoredFloat = false
             }
 
-            let isNotificationCenterDrawer = notificationCenterOwnerNames.contains(ownerName) &&
-                                             rect.height > menuBarHeight + 4
+            let isNotificationCenterDrawer = isNotificationCenter &&
+                                             rect.height >= 200 &&
+                                             rect.width >= 150
 
             guard isPopupMenu || isStatusAnchoredPopover || isRightEdgeAnchoredFloat || isNotificationCenterDrawer else {
                 continue
@@ -332,6 +369,7 @@ enum MenuBarGeometry {
         in windowInfoList: [[String: Any]],
         minimumLayer: Int,
         menuBarHeight: CGFloat,
+        screenWidth: CGFloat = 0,
         ignoringWindowIDs: Set<CGWindowID> = []
     ) -> Bool {
         let layerKey = kCGWindowLayer as String
@@ -364,6 +402,10 @@ enum MenuBarGeometry {
                 continue
             }
 
+            if screenWidth > 0 && rect.width >= screenWidth * 0.9 {
+                continue
+            }
+
             if rect.contains(cgPoint) {
                 return true
             }
@@ -378,28 +420,28 @@ enum MenuBarGeometry {
     }
 
     /// Decides whether to skip clicking when a menu or popover is already open.
-    /// - On the left menu bar, native hover-switching handles adjacent items, so always skip.
+    /// - On the left menu bar, skip only if a left-side menu is open (native hover-switching handles adjacent items),
+    ///   so right-side popovers/menus never block left-side app menus.
     /// - On the right menu bar:
-    ///   - Skip when an Apple menu is open and the cursor is on an Apple item (native hover-switching).
     ///   - Skip when Notification Center is open and the cursor is on the Clock (prevents toggle-closing).
-    ///   - Otherwise allow switching to the new status item.
+    ///   - Otherwise allow clicking so active menus/Control Center popovers dismiss and switch cleanly.
     static func shouldSkipClickForOpenMenus(
         openMenus: [OpenMenuWindow],
         isInRightMenuBar: Bool,
         isCursorOverAppleRightItem: Bool,
-        isCursorOverClockItem: Bool = false
+        isCursorOverClockItem: Bool = false,
+        rightAreaMinX: CGFloat? = nil,
+        screenWidth: CGFloat = 0
     ) -> Bool {
         guard !openMenus.isEmpty else {
             return false
         }
 
-        guard isInRightMenuBar else {
-            return true
-        }
-
-        let hasOpenAppleMenu = openMenus.contains { appleMenuOwnerNames.contains($0.ownerName) }
-        if hasOpenAppleMenu && isCursorOverAppleRightItem {
-            return true
+        if !isInRightMenuBar {
+            let leftBoundaryX = rightAreaMinX ?? (screenWidth > 0 ? screenWidth * 0.5 : .greatestFiniteMagnitude)
+            return openMenus.contains { menu in
+                !notificationCenterOwnerNames.contains(menu.ownerName) && menu.bounds.midX < leftBoundaryX
+            }
         }
 
         let hasOpenNotificationCenter = openMenus.contains { notificationCenterOwnerNames.contains($0.ownerName) }
@@ -408,6 +450,88 @@ enum MenuBarGeometry {
         }
 
         return false
+    }
+
+    /// Returns `true` when any previously open menu/popover window is still visible or mid-fade,
+    /// avoiding follow-up clicks landing while macOS teardown still intercepts input.
+    static func isAnyWindowVisibleOrFading(
+        windowIDs: Set<CGWindowID>,
+        in windowInfoList: [[String: Any]],
+        minimumAlpha: Double = 0.2
+    ) -> Bool {
+        guard !windowIDs.isEmpty else {
+            return false
+        }
+
+        let numberKey = kCGWindowNumber as String
+        let onscreenKey = kCGWindowIsOnscreen as String
+        let alphaKey = kCGWindowAlpha as String
+
+        for info in windowInfoList {
+            let windowID = (info[numberKey] as? UInt32) ?? CGWindowID(info[numberKey] as? Int ?? 0)
+            guard windowIDs.contains(windowID) else {
+                continue
+            }
+            if let onscreen = info[onscreenKey] as? Bool, !onscreen {
+                continue
+            }
+            if let alpha = info[alphaKey] as? Double, alpha < minimumAlpha {
+                continue
+            }
+            return true
+        }
+
+        return false
+    }
+
+    /// Returns `true` when Notification Center's drawer is visible or sliding in on screen,
+    /// preventing post-click verification from toggling it shut mid-animation.
+    static func hasVisibleNotificationCenterWindow(
+        in windowInfoList: [[String: Any]],
+        screenWidth: CGFloat = 0,
+        minimumAlpha: Double = 0.25
+    ) -> Bool {
+        let ownerKey = kCGWindowOwnerName as String
+        let onscreenKey = kCGWindowIsOnscreen as String
+        let alphaKey = kCGWindowAlpha as String
+        let boundsKey = kCGWindowBounds as String
+
+        for info in windowInfoList {
+            guard let ownerName = info[ownerKey] as? String,
+                  notificationCenterOwnerNames.contains(ownerName) else {
+                continue
+            }
+            if let onscreen = info[onscreenKey] as? Bool, !onscreen {
+                continue
+            }
+            if let alpha = info[alphaKey] as? Double, alpha < minimumAlpha {
+                continue
+            }
+            guard let boundsDict = info[boundsKey] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  rect.height >= 200,
+                  rect.width >= 150 else {
+                continue
+            }
+            if screenWidth > 0 && rect.width >= screenWidth * 0.9 {
+                continue
+            }
+            if screenWidth > 0 && (rect.minX >= screenWidth - 2 || rect.maxX <= 2) {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Excludes the outermost top-right screen corner pixels so Clock hovers don't race Top-Right Hot Corners.
+    static func isPointInTopRightHotCorner(
+        cgPoint: CGPoint,
+        screenFrameCG: CGRect,
+        cornerSize: CGFloat = 6
+    ) -> Bool {
+        cgPoint.x >= screenFrameCG.maxX - cornerSize &&
+        cgPoint.y <= screenFrameCG.minY + cornerSize
     }
 
     /// Determines how a post-dismiss switch check should proceed once a click was sent while a menu was open.
