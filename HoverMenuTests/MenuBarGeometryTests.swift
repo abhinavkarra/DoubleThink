@@ -441,24 +441,52 @@ final class MenuBarGeometryTests: XCTestCase {
 
     func testFadingWindowAndTopRightHotCornerDetection() {
         let numberKey = kCGWindowNumber as String
+        let layerKey = kCGWindowLayer as String
         let onscreenKey = kCGWindowIsOnscreen as String
         let alphaKey = kCGWindowAlpha as String
+        let ownerKey = kCGWindowOwnerName as String
+        let pidKey = kCGWindowOwnerPID as String
+        let boundsKey = kCGWindowBounds as String
 
         let windows: [[String: Any]] = [
-            [numberKey: 10, onscreenKey: true, alphaKey: 0.55],
-            [numberKey: 11, onscreenKey: true, alphaKey: 0.12]
+            [numberKey: 10, layerKey: 25, onscreenKey: true, alphaKey: 0.55],
+            [numberKey: 11, layerKey: 25, onscreenKey: true, alphaKey: 0.12],
+            [numberKey: 12, layerKey: 101, onscreenKey: true, alphaKey: 0.35]
         ]
 
         XCTAssertTrue(MenuBarGeometry.isAnyWindowVisibleOrFading(windowIDs: [10], in: windows, minimumAlpha: 0.2))
         XCTAssertFalse(MenuBarGeometry.isAnyWindowVisibleOrFading(windowIDs: [11], in: windows, minimumAlpha: 0.2))
         XCTAssertFalse(MenuBarGeometry.isAnyWindowVisibleOrFading(windowIDs: [99], in: windows, minimumAlpha: 0.2))
+        XCTAssertTrue(MenuBarGeometry.isAnyWindowVisibleOrFading(
+            windowIDs: [12],
+            in: windows,
+            minimumAlpha: 0.45,
+            popupMenuLayer: 101,
+            popupMinimumAlpha: 0.25
+        ))
+
+        let statusOwnedPopoverWindows: [[String: Any]] = [
+            [numberKey: 20, ownerKey: "SystemMonitor", pidKey: 555, layerKey: 0, alphaKey: 1.0,
+             boundsKey: ["X": 1400.0, "Y": 38.0, "Width": 320.0, "Height": 420.0]],
+            [numberKey: 21, ownerKey: "Safari", pidKey: 556, layerKey: 0, alphaKey: 1.0,
+             boundsKey: ["X": 1400.0, "Y": 38.0, "Width": 320.0, "Height": 420.0]]
+        ]
+        let detected = MenuBarGeometry.openMenuAndPopoverWindows(
+            in: statusOwnedPopoverWindows,
+            popupMenuLayer: 101,
+            statusLayer: 25,
+            floatingLayer: 3,
+            menuBarHeight: 38,
+            screenWidth: 1920,
+            rightAreaMinX: 1064,
+            statusItemOwnerPIDs: [555]
+        )
+        XCTAssertEqual(detected.map(\.ownerName), ["SystemMonitor"])
 
         let cgScreen = CGRect(x: 0, y: 0, width: 1920, height: 1243)
         XCTAssertTrue(MenuBarGeometry.isPointInTopRightHotCorner(cgPoint: CGPoint(x: 1918, y: 2), screenFrameCG: cgScreen))
         XCTAssertFalse(MenuBarGeometry.isPointInTopRightHotCorner(cgPoint: CGPoint(x: 1850, y: 18), screenFrameCG: cgScreen))
 
-        let ownerKey = kCGWindowOwnerName as String
-        let boundsKey = kCGWindowBounds as String
         let slidingNC: [[String: Any]] = [
             [ownerKey: "Notification Center", onscreenKey: true, alphaKey: 0.45,
              boundsKey: ["X": 1700.0, "Y": 38.0, "Width": 220.0, "Height": 900.0]]

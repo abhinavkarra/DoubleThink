@@ -257,9 +257,8 @@ enum MenuBarGeometry {
         return !isWithinRadius(currentPoint, pendingLoc, radius: jitterRadius)
     }
 
-    /// Collects visible, on-screen, non-fading (`alpha >= 0.95`) popup menus (`layer == popupMenuLayer`),
-    /// status-bar popovers, and non-fullscreen right-side floating panels (like Focus, Control Center,
-    /// SwiftUI MenuBarExtra popovers, and Notification Center drawers).
+    /// Collects visible, on-screen popup menus (`layer == popupMenuLayer`), status-bar popovers,
+    /// status-item-owned normal-layer popovers, and right-side floating panels / Notification Center drawers.
     static func openMenuAndPopoverWindows(
         in windowInfoList: [[String: Any]],
         popupMenuLayer: Int,
@@ -268,7 +267,8 @@ enum MenuBarGeometry {
         menuBarHeight: CGFloat,
         screenWidth: CGFloat = 0,
         rightAreaMinX: CGFloat? = nil,
-        notchGapHorizontalRange: ClosedRange<CGFloat>? = nil
+        notchGapHorizontalRange: ClosedRange<CGFloat>? = nil,
+        statusItemOwnerPIDs: Set<pid_t> = []
     ) -> [OpenMenuWindow] {
         let layerKey = kCGWindowLayer as String
         let alphaKey = kCGWindowAlpha as String
@@ -311,6 +311,10 @@ enum MenuBarGeometry {
                 continue
             }
 
+            let windowID = (info[numberKey] as? UInt32) ?? CGWindowID(info[numberKey] as? Int ?? 0)
+            let ownerPID = pid_t(info[pidKey] as? Int ?? 0)
+            let rightThresholdX = rightAreaMinX ?? (screenWidth > 0 ? screenWidth * 0.5 : 0)
+
             let isPopupMenu = layer == popupMenuLayer
             let isStatusAnchoredPopover = !isNotificationCenter &&
                                           layer >= statusLayer &&
@@ -325,18 +329,27 @@ enum MenuBarGeometry {
                rect.minY >= menuBarHeight - 8 &&
                rect.minY <= menuBarHeight + 24 &&
                (screenWidth <= 0 || rect.width <= 600) {
-                let rightThresholdX = rightAreaMinX ?? (screenWidth > 0 ? screenWidth * 0.5 : 0)
                 let anchoredRight = rect.midX >= rightThresholdX - 80
                 isRightEdgeAnchoredFloat = anchoredRight || appleMenuOwnerNames.contains(ownerName)
             } else {
                 isRightEdgeAnchoredFloat = false
             }
 
+            let isStatusOwnedPopoverWindow = !isNotificationCenter &&
+                                             layer >= 0 && layer < floatingLayer &&
+                                             statusItemOwnerPIDs.contains(ownerPID) &&
+                                             rect.height > menuBarHeight + 4 &&
+                                             rect.height <= 750 &&
+                                             rect.minY >= menuBarHeight - 8 &&
+                                             rect.minY <= menuBarHeight + 24 &&
+                                             (screenWidth <= 0 || rect.width <= 600) &&
+                                             rect.midX >= rightThresholdX - 80
+
             let isNotificationCenterDrawer = isNotificationCenter &&
                                              rect.height >= 200 &&
                                              rect.width >= 150
 
-            guard isPopupMenu || isStatusAnchoredPopover || isRightEdgeAnchoredFloat || isNotificationCenterDrawer else {
+            guard isPopupMenu || isStatusAnchoredPopover || isRightEdgeAnchoredFloat || isStatusOwnedPopoverWindow || isNotificationCenterDrawer else {
                 continue
             }
 
@@ -346,9 +359,6 @@ enum MenuBarGeometry {
                notchRange.contains(rect.midX) {
                 continue
             }
-
-            let windowID = (info[numberKey] as? UInt32) ?? CGWindowID(info[numberKey] as? Int ?? 0)
-            let ownerPID = pid_t(info[pidKey] as? Int ?? 0)
 
             result.append(OpenMenuWindow(
                 windowID: windowID,
@@ -453,17 +463,20 @@ enum MenuBarGeometry {
     }
 
     /// Returns `true` when any previously open menu/popover window is still visible or mid-fade,
-    /// avoiding follow-up clicks landing while macOS teardown still intercepts input.
+    /// avoiding follow-up clicks landing while macOS teardown still intercepts input or while NSMenu fades overlap.
     static func isAnyWindowVisibleOrFading(
         windowIDs: Set<CGWindowID>,
         in windowInfoList: [[String: Any]],
-        minimumAlpha: Double = 0.2
+        minimumAlpha: Double = 0.2,
+        popupMenuLayer: Int? = nil,
+        popupMinimumAlpha: Double = 0.25
     ) -> Bool {
         guard !windowIDs.isEmpty else {
             return false
         }
 
         let numberKey = kCGWindowNumber as String
+        let layerKey = kCGWindowLayer as String
         let onscreenKey = kCGWindowIsOnscreen as String
         let alphaKey = kCGWindowAlpha as String
 
@@ -475,7 +488,9 @@ enum MenuBarGeometry {
             if let onscreen = info[onscreenKey] as? Bool, !onscreen {
                 continue
             }
-            if let alpha = info[alphaKey] as? Double, alpha < minimumAlpha {
+            let layer = info[layerKey] as? Int
+            let requiredAlpha = (popupMenuLayer != nil && layer == popupMenuLayer) ? popupMinimumAlpha : minimumAlpha
+            if let alpha = info[alphaKey] as? Double, alpha < requiredAlpha {
                 continue
             }
             return true

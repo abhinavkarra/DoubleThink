@@ -4,7 +4,7 @@ import CoreGraphics
 import os
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Config {
         static let hoverDelay: TimeInterval = 0.11
         static let scrubHoverDelay: TimeInterval = 0.025
@@ -61,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cachedStatusItemsTimestamp: TimeInterval = 0
     private var isRefreshingStatusItems = false
     private var isRightBarScrubActive = false
+    private var isOwnMenuOpen = false
     private var interactionGeneration: UInt64 = 0
     private var clockToggleCooldownUntil: TimeInterval = 0
     private var suppressStationaryRetriggerOrigin: CGPoint?
@@ -94,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.handleWorkspaceOrSpaceChange()
+            self?.handleApplicationActivation()
         }
         let spaceObserver = notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
@@ -104,6 +105,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleWorkspaceOrSpaceChange()
         }
         workspaceObservers = [appObserver, spaceObserver]
+    }
+
+    private func handleApplicationActivation() {
+        let mouseLoc = NSEvent.mouseLocation
+        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
+        // Opening/closing an app-activating menu bar popover (e.g. a system monitor) triggers
+        // didActivateApplicationNotification while the pointer is still in the menu bar; keep
+        // lastTrigger intact so it cannot loop open/closed on a stationary cursor.
+        if let screen = effectiveScreenMetrics(containing: mouseLoc, screens: screens),
+           MenuBarGeometry.isPointInMenuBar(mouseLoc, screen: screen) {
+            if isHoverEnabled {
+                refreshStatusItemsIfNeeded(force: true)
+            }
+            return
+        }
+        handleWorkspaceOrSpaceChange()
     }
 
     private func stopWorkspaceObservers() {
@@ -179,8 +196,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
+        menu.delegate = self
         item.menu = menu
         statusItem = item
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === statusItem?.menu {
+            isOwnMenuOpen = true
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === statusItem?.menu {
+            isOwnMenuOpen = false
+        }
     }
 
     @objc private func toggleHoverEnabled() {
@@ -594,6 +624,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        if isOwnMenuOpen, evaluation.statusItem?.ownerPID != currentPID {
+            statusItem?.menu?.cancelTrackingWithoutAnimation()
+            isOwnMenuOpen = false
+            lastTriggerLocation = evaluation.location
+            lastTriggeredItem = evaluation.statusItem
+            if isInRight {
+                isRightBarScrubActive = true
+            }
+            scheduleFollowUpOpenCheck(
+                at: evaluation.location,
+                targetItem: evaluation.statusItem,
+                previousWindowIDs: evaluation.openMenuWindowIDs,
+                remainingAttempts: Config.maxSwitchWaitAttempts,
+                generation: expectedGeneration
+            )
+            return
+        }
+
         simulateClick(at: evaluation.location, screens: evaluation.screens)
         lastTriggerLocation = evaluation.location
         lastTriggeredItem = evaluation.statusItem
@@ -697,14 +746,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         let windowList = (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]) ?? []
+        let popupLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
         let openMenus = MenuBarGeometry.openMenuAndPopoverWindows(
             in: windowList,
-            popupMenuLayer: Int(CGWindowLevelForKey(.popUpMenuWindow)),
+            popupMenuLayer: popupLayer,
             statusLayer: Int(CGWindowLevelForKey(.statusWindow)),
             menuBarHeight: screen.menuBarHeight,
             screenWidth: screen.frame.width,
             rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
-            notchGapHorizontalRange: screen.notchGapHorizontalRange
+            notchGapHorizontalRange: screen.notchGapHorizontalRange,
+            statusItemOwnerPIDs: Set(cachedStatusItems.map(\.ownerPID))
         )
         var decision = MenuBarGeometry.followUpDecision(
             openMenus: openMenus,
@@ -716,7 +767,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            MenuBarGeometry.isAnyWindowVisibleOrFading(
                windowIDs: previousWindowIDs,
                in: windowList,
-               minimumAlpha: Config.fadeWaitMinimumAlpha
+               minimumAlpha: Config.fadeWaitMinimumAlpha,
+               popupMenuLayer: popupLayer,
+               popupMinimumAlpha: 0.25
            ) {
             decision = .waitForPreviousMenuToClose
         }
@@ -801,7 +854,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 menuBarHeight: screen.menuBarHeight,
                 screenWidth: screen.frame.width,
                 rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
-                notchGapHorizontalRange: screen.notchGapHorizontalRange
+                notchGapHorizontalRange: screen.notchGapHorizontalRange,
+                statusItemOwnerPIDs: Set(self.cachedStatusItems.map(\.ownerPID))
             )
             guard openMenus.isEmpty else {
                 return
@@ -815,6 +869,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let currentItem = isInRight ? self.rightStatusItem(at: cgPoint, allowRefresh: false) : nil
             let effectiveItem = currentItem ?? expectedItem
             let targetIsClock = self.isClockItem(effectiveItem, screenWidth: screen.frame.width)
+
+            // If clicking a non-Apple status item activated its app (e.g. a system monitor popover),
+            // treat the switch as succeeded so it doesn't loop open and closed.
+            if let effectiveItem,
+               !effectiveItem.isAppleItem,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == effectiveItem.ownerPID {
+                return
+            }
 
             // Never toggle Clock a second time if Notification Center is already sliding into view.
             if targetIsClock,
@@ -846,7 +908,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if targetIsClock {
                     self.clockToggleCooldownUntil = ProcessInfo.processInfo.systemUptime + Config.clockToggleCooldown
                 }
-            } else if !targetIsClock {
+            } else if expectedItem == nil && !targetIsClock {
                 self.clearLastTrigger()
                 self.logger.debug("Cleared lastTriggerLocation: no menu opened after click.")
             }
@@ -868,7 +930,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menuBarHeight: screen.menuBarHeight,
             screenWidth: screen.frame.width,
             rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
-            notchGapHorizontalRange: screen.notchGapHorizontalRange
+            notchGapHorizontalRange: screen.notchGapHorizontalRange,
+            statusItemOwnerPIDs: Set(cachedStatusItems.map(\.ownerPID))
         )
     }
 
@@ -969,7 +1032,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menuBarHeight: screen.menuBarHeight,
             screenWidth: screen.frame.width,
             rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
-            notchGapHorizontalRange: screen.notchGapHorizontalRange
+            notchGapHorizontalRange: screen.notchGapHorizontalRange,
+            statusItemOwnerPIDs: Set(cachedStatusItems.map(\.ownerPID))
         )
         let openMenuIDs = Set(openMenus.map(\.windowID))
         if openMenuIDs != lastObservedOpenMenuWindowIDs {
@@ -1086,12 +1150,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             (ProcessInfo.processInfo.systemUptime - cachedStatusItemsTimestamp) <= maxAge
     }
 
+    private func ownMenuBarStatusItem() -> MenuBarStatusItem? {
+        guard let window = statusItem?.button?.window else {
+            return nil
+        }
+        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
+        guard let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens) else {
+            return nil
+        }
+        let nsFrame = window.frame
+        let cgRect = CGRect(
+            x: nsFrame.minX,
+            y: primaryHeight - nsFrame.maxY,
+            width: nsFrame.width,
+            height: nsFrame.height
+        )
+        return MenuBarStatusItem(
+            rect: cgRect,
+            isAppleItem: false,
+            ownerPID: ProcessInfo.processInfo.processIdentifier
+        )
+    }
+
     private func applyRefreshedStatusItems(_ items: [MenuBarStatusItem]) {
-        cachedStatusItems = items
+        var combined = items
+        if let ownItem = ownMenuBarStatusItem(),
+           !combined.contains(where: { $0.ownerPID == ownItem.ownerPID }) {
+            combined.append(ownItem)
+        }
+        cachedStatusItems = combined
         cachedStatusItemsTimestamp = ProcessInfo.processInfo.systemUptime
         isRefreshingStatusItems = false
-        if let prevItem = lastTriggeredItem, !items.contains(prevItem) {
-            if let resizedSameItem = items.first(where: {
+        if let prevItem = lastTriggeredItem, !combined.contains(prevItem) {
+            if let resizedSameItem = combined.first(where: {
                 $0.ownerPID == prevItem.ownerPID &&
                 abs($0.rect.midX - prevItem.rect.midX) < 12 &&
                 abs($0.rect.minY - prevItem.rect.minY) < 8
