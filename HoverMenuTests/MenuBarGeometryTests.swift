@@ -714,4 +714,33 @@ final class MenuBarGeometryTests: XCTestCase {
         XCTAssertEqual(downgradeCandidate?.version, v103)
         XCTAssertEqual(downgradeCandidate?.isDowngradeToStable, true)
     }
+
+    func testInterfaceModelReflectsControlsAndUpdaterState() {
+        let updater = UpdateManager()
+        XCTAssertFalse(updater.isChecking)
+        XCTAssertFalse(updater.isInstalling)
+        XCTAssertNil(updater.availableCandidate)
+
+        let model = DoubleThinkInterfaceModel(
+            updateManager: updater,
+            isAccessibilityTrusted: false,
+            isHoverEnabled: true,
+            supportsGrouping: true,
+            isGroupCollapsed: true,
+            isAutoCollapseEnabled: true,
+            isLaunchAtLoginEnabled: false
+        )
+
+        XCTAssertFalse(model.isAccessibilityTrusted)
+        XCTAssertTrue(model.isHoverEnabled)
+        XCTAssertTrue(model.supportsGrouping)
+        XCTAssertTrue(model.isGroupCollapsed)
+        XCTAssertTrue(model.isAutoCollapseEnabled)
+        XCTAssertFalse(model.isLaunchAtLoginEnabled)
+
+        var toggledHover: Bool?
+        model.onSetHoverEnabled = { toggledHover = $0 }
+        model.onSetHoverEnabled?(false)
+        XCTAssertEqual(toggledHover, false)
+    }
 }

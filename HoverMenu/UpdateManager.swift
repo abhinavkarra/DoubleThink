@@ -1,4 +1,5 @@
 import Cocoa
+import Combine
 import Foundation
 import os
 
@@ -215,7 +216,7 @@ enum UpdateReleaseSelector {
     }
 }
 
-final class UpdateManager {
+final class UpdateManager: ObservableObject {
     private enum Constants {
         static let releasesEndpoint = URL(string: "https://api.github.com/repos/abhinavkarra/DoubleThink/releases?per_page=15")!
         static let autoUpdateDefaultsKey = "DoubleThink.autoUpdateEnabled"
@@ -232,12 +233,19 @@ final class UpdateManager {
     private var deferredInstallTimer: Timer?
     private var pendingAutoInstallCandidate: UpdateCandidate?
 
-    private(set) var isChecking = false {
+    @Published private(set) var isChecking = false {
         didSet { onStateChanged?() }
     }
-    private(set) var isInstalling = false {
+    @Published private(set) var isInstalling = false {
         didSet { onStateChanged?() }
     }
+    @Published private(set) var availableCandidate: UpdateCandidate? {
+        didSet { onStateChanged?() }
+    }
+    @Published private(set) var lastCheckSummary: String? {
+        didSet { onStateChanged?() }
+    }
+    @Published private(set) var lastCheckFailed = false
 
     var isAutomaticUpdatesEnabled: Bool {
         get {
@@ -248,6 +256,7 @@ final class UpdateManager {
             return defaults.bool(forKey: Constants.autoUpdateDefaultsKey)
         }
         set {
+            objectWillChange.send()
             UserDefaults.standard.set(newValue, forKey: Constants.autoUpdateDefaultsKey)
             rescheduleBackgroundChecks()
             onStateChanged?()
@@ -259,7 +268,11 @@ final class UpdateManager {
             UserDefaults.standard.bool(forKey: Constants.developerModeDefaultsKey)
         }
         set {
+            objectWillChange.send()
             UserDefaults.standard.set(newValue, forKey: Constants.developerModeDefaultsKey)
+            availableCandidate = nil
+            lastCheckSummary = nil
+            lastCheckFailed = false
             onStateChanged?()
         }
     }
@@ -327,9 +340,17 @@ final class UpdateManager {
         periodicTimer = timer
     }
 
-    func checkForUpdates(userInitiated: Bool, allowDowngradeToStable: Bool = false) {
+    func checkForUpdates(
+        userInitiated: Bool,
+        allowDowngradeToStable: Bool = false,
+        showModalDialogs: Bool = true
+    ) {
         guard !isChecking, !isInstalling else { return }
         isChecking = true
+        if userInitiated {
+            lastCheckFailed = false
+            lastCheckSummary = "Checking GitHub releases…"
+        }
 
         var request = URLRequest(url: Constants.releasesEndpoint)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -345,7 +366,9 @@ final class UpdateManager {
 
                 if let error {
                     self.logger.error("Update check failed: \(error.localizedDescription, privacy: .public)")
-                    if userInitiated {
+                    self.lastCheckFailed = true
+                    self.lastCheckSummary = error.localizedDescription
+                    if userInitiated && showModalDialogs {
                         self.presentAlert(
                             title: "Unable to Check for Updates",
                             message: error.localizedDescription
@@ -356,7 +379,9 @@ final class UpdateManager {
 
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     self.logger.error("Update check HTTP \(http.statusCode, privacy: .public)")
-                    if userInitiated {
+                    self.lastCheckFailed = true
+                    self.lastCheckSummary = "GitHub returned HTTP \(http.statusCode)."
+                    if userInitiated && showModalDialogs {
                         self.presentAlert(
                             title: "Unable to Check for Updates",
                             message: "GitHub returned HTTP \(http.statusCode)."
@@ -367,7 +392,9 @@ final class UpdateManager {
 
                 guard let data,
                       let releases = try? JSONDecoder().decode([GitHubRelease].self, from: data) else {
-                    if userInitiated {
+                    self.lastCheckFailed = true
+                    self.lastCheckSummary = "Unexpected release metadata from GitHub."
+                    if userInitiated && showModalDialogs {
                         self.presentAlert(
                             title: "Unable to Parse Releases",
                             message: "Received unexpected release metadata from GitHub."
@@ -382,7 +409,10 @@ final class UpdateManager {
                     developerModeEnabled: devMode,
                     allowDowngradeToStable: allowDowngradeToStable
                 ) else {
-                    if userInitiated {
+                    self.availableCandidate = nil
+                    self.lastCheckFailed = false
+                    self.lastCheckSummary = "Up to date (v\(current.displayString))"
+                    if userInitiated && showModalDialogs {
                         self.presentAlert(
                             title: "DoubleThink is Up to Date",
                             message: "You're running v\(current.displayString) on the \(self.currentChannelLabel) channel."
@@ -391,14 +421,33 @@ final class UpdateManager {
                     return
                 }
 
-                self.handleAvailableCandidate(candidate, userInitiated: userInitiated)
+                self.handleAvailableCandidate(candidate, userInitiated: userInitiated, showModalDialogs: showModalDialogs)
             }
         }.resume()
     }
 
-    private func handleAvailableCandidate(_ candidate: UpdateCandidate, userInitiated: Bool) {
+    func installAvailableCandidate(showModalDialogs: Bool = false) {
+        guard let candidate = availableCandidate else { return }
+        downloadAndInstall(candidate, userInitiated: showModalDialogs || true, showModalDialogs: showModalDialogs)
+    }
+
+    private func handleAvailableCandidate(
+        _ candidate: UpdateCandidate,
+        userInitiated: Bool,
+        showModalDialogs: Bool
+    ) {
+        availableCandidate = candidate
+        lastCheckFailed = false
+        lastCheckSummary = candidate.isDowngradeToStable
+            ? "Stable v\(candidate.version.displayString) available"
+            : "Update v\(candidate.version.displayString) available"
+
         if !userInitiated && isAutomaticUpdatesEnabled && !candidate.isDowngradeToStable {
             scheduleOrInstallAutomatically(candidate)
+            return
+        }
+
+        guard showModalDialogs else {
             return
         }
 
@@ -424,7 +473,7 @@ final class UpdateManager {
         alert.addButton(withTitle: "Later")
 
         if alert.runModal() == .alertFirstButtonReturn {
-            downloadAndInstall(candidate, userInitiated: true)
+            downloadAndInstall(candidate, userInitiated: true, showModalDialogs: true)
         }
     }
 
@@ -456,14 +505,17 @@ final class UpdateManager {
         deferredInstallTimer = timer
     }
 
-    private func downloadAndInstall(_ candidate: UpdateCandidate, userInitiated: Bool) {
+    private func downloadAndInstall(_ candidate: UpdateCandidate, userInitiated: Bool, showModalDialogs: Bool = true) {
         guard !isInstalling else { return }
 
         let targetAppURL = Bundle.main.bundleURL
         let parentDir = targetAppURL.deletingLastPathComponent()
         guard targetAppURL.pathExtension == "app",
               FileManager.default.isWritableFile(atPath: parentDir.path) else {
-            if userInitiated {
+            let reason = "Move DoubleThink.app into /Applications to enable self-updates."
+            lastCheckFailed = true
+            lastCheckSummary = reason
+            if userInitiated && showModalDialogs {
                 presentAlert(
                     title: "Move DoubleThink to Applications",
                     message: "DoubleThink cannot update itself from \(targetAppURL.path). Move DoubleThink.app into /Applications first."
@@ -473,17 +525,19 @@ final class UpdateManager {
         }
 
         isInstalling = true
+        lastCheckFailed = false
+        lastCheckSummary = "Installing v\(candidate.version.displayString)…"
         logger.notice("Downloading DoubleThink v\(candidate.version.displayString, privacy: .public)...")
 
         session.downloadTask(with: candidate.asset.browserDownloadURL) { [weak self] tempFileURL, _, error in
             guard let self else { return }
 
             if let error {
-                self.finishInstallWithError("Download failed: \(error.localizedDescription)", userInitiated: userInitiated)
+                self.finishInstallWithError("Download failed: \(error.localizedDescription)", userInitiated: userInitiated, showModalDialogs: showModalDialogs)
                 return
             }
             guard let tempFileURL else {
-                self.finishInstallWithError("Downloaded archive was missing.", userInitiated: userInitiated)
+                self.finishInstallWithError("Downloaded archive was missing.", userInitiated: userInitiated, showModalDialogs: showModalDialogs)
                 return
             }
 
@@ -495,17 +549,19 @@ final class UpdateManager {
                         targetAppURL: targetAppURL
                     )
                 } catch {
-                    self.finishInstallWithError(error.localizedDescription, userInitiated: userInitiated)
+                    self.finishInstallWithError(error.localizedDescription, userInitiated: userInitiated, showModalDialogs: showModalDialogs)
                 }
             }
         }.resume()
     }
 
-    private func finishInstallWithError(_ message: String, userInitiated: Bool) {
+    private func finishInstallWithError(_ message: String, userInitiated: Bool, showModalDialogs: Bool) {
         logger.error("Update installation failed: \(message, privacy: .public)")
         DispatchQueue.main.async {
             self.isInstalling = false
-            if userInitiated {
+            self.lastCheckFailed = true
+            self.lastCheckSummary = message
+            if userInitiated && showModalDialogs {
                 self.presentAlert(title: "Update Failed", message: message)
             }
         }
