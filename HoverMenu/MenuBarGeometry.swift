@@ -549,6 +549,29 @@ enum MenuBarGeometry {
         cgPoint.y <= screenFrameCG.minY + cornerSize
     }
 
+    /// Verifies that the hidden collapse spacer sits immediately to the left of DoubleThink's main icon.
+    static func isSpacerPositionedLeftOfMainItem(spacerFrame: CGRect, mainFrame: CGRect) -> Bool {
+        spacerFrame.maxX <= mainFrame.minX + 2
+    }
+
+    /// Returns `true` when `cgPoint` lies to the left of DoubleThink's main icon while grouped items are collapsed.
+    static func isPointInCollapsedSpacerArea(
+        cgPoint: CGPoint,
+        mainItemRect: CGRect,
+        isGroupCollapsed: Bool
+    ) -> Bool {
+        isGroupCollapsed && cgPoint.x < mainItemRect.minX
+    }
+
+    /// Determines whether hovering DoubleThink's own brain icon should skip opening its settings menu
+    /// (for instance, right after expanding grouped items inline via hover).
+    static func shouldSuppressOwnMenuOnHover(
+        isGroupCollapsed: Bool,
+        suppressOwnMenuUntilLeaving: Bool
+    ) -> Bool {
+        isGroupCollapsed || suppressOwnMenuUntilLeaving
+    }
+
     /// Determines how a post-dismiss switch check should proceed once a click was sent while a menu was open.
     static func followUpDecision(
         openMenus: [OpenMenuWindow],

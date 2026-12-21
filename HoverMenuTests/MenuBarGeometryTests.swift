@@ -500,6 +500,24 @@ final class MenuBarGeometryTests: XCTestCase {
         XCTAssertFalse(MenuBarGeometry.hasVisibleNotificationCenterWindow(in: toastOnly, screenWidth: 1920))
     }
 
+    func testGroupedSpacerPositioningAndCollapsedHitFiltering() {
+        let mainFrame = CGRect(x: 1344, y: 1205, width: 24, height: 38)
+        let validSpacer = CGRect(x: 1064, y: 1205, width: 280, height: 38)
+        let misplacedSpacer = CGRect(x: 1400, y: 1205, width: 280, height: 38)
+
+        XCTAssertTrue(MenuBarGeometry.isSpacerPositionedLeftOfMainItem(spacerFrame: validSpacer, mainFrame: mainFrame))
+        XCTAssertFalse(MenuBarGeometry.isSpacerPositionedLeftOfMainItem(spacerFrame: misplacedSpacer, mainFrame: mainFrame))
+
+        let mainCGRect = CGRect(x: 1344, y: 7, width: 24, height: 24)
+        XCTAssertTrue(MenuBarGeometry.isPointInCollapsedSpacerArea(cgPoint: CGPoint(x: 1250, y: 19), mainItemRect: mainCGRect, isGroupCollapsed: true))
+        XCTAssertFalse(MenuBarGeometry.isPointInCollapsedSpacerArea(cgPoint: CGPoint(x: 1350, y: 19), mainItemRect: mainCGRect, isGroupCollapsed: true))
+        XCTAssertFalse(MenuBarGeometry.isPointInCollapsedSpacerArea(cgPoint: CGPoint(x: 1250, y: 19), mainItemRect: mainCGRect, isGroupCollapsed: false))
+
+        XCTAssertTrue(MenuBarGeometry.shouldSuppressOwnMenuOnHover(isGroupCollapsed: true, suppressOwnMenuUntilLeaving: false))
+        XCTAssertTrue(MenuBarGeometry.shouldSuppressOwnMenuOnHover(isGroupCollapsed: false, suppressOwnMenuUntilLeaving: true))
+        XCTAssertFalse(MenuBarGeometry.shouldSuppressOwnMenuOnHover(isGroupCollapsed: false, suppressOwnMenuUntilLeaving: false))
+    }
+
     func testStatusItemVerticalPaddingAndHorizontalOverlapDisambiguation() {
         let lmStudio = MenuBarStatusItem(rect: CGRect(x: 1450, y: 7, width: 40, height: 24), isAppleItem: false, ownerPID: 10)
         let sparkle = MenuBarStatusItem(rect: CGRect(x: 1488, y: 7, width: 34.5, height: 24), isAppleItem: false, ownerPID: 11)
