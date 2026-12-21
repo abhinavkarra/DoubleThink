@@ -5,7 +5,7 @@ import os
 import ServiceManagement
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private enum Config {
         static let hoverDelay: TimeInterval = 0.11
         static let scrubHoverDelay: TimeInterval = 0.025
@@ -25,13 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         static let clockFallbackRegionWidth: CGFloat = 150
         static let permissionPollInterval: TimeInterval = 1.0
         static let statusItemCacheTTL: TimeInterval = 0.25
-        static let expandedSpacerLength: CGFloat = 14
-        static let autoCollapseDelay: TimeInterval = 1.5
-        static let autoCollapseRetryDelay: TimeInterval = 0.6
-        static let mainAutosaveName = "DoubleThinkMain"
-        static let spacerAutosaveName = "DoubleThinkSpacer"
-        static let groupCollapsedDefaultsKey = "DoubleThink.isGroupCollapsed"
-        static let autoCollapseDefaultsKey = "DoubleThink.isAutoCollapseEnabled"
         static let relaunchArg = "--relaunched-after-ax"
     }
 
@@ -42,17 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     private let updateManager = UpdateManager()
     private var statusItem: NSStatusItem?
-    private var spacerItem: NSStatusItem?
     private var controlPopover: NSPopover?
     private var interfaceModel: DoubleThinkInterfaceModel?
     private var popoverRefreshTimer: Timer?
-    private var mainWindowMoveObserver: NSObjectProtocol?
-    private var autoCollapseTimer: Timer?
     private var isHoverEnabled = true
-    private var isGroupCollapsed = false
-    private var isAutoCollapseEnabled = true
-    private var expandedViaHover = false
-    private var suppressOwnMenuUntilLeavingMainItem = false
 
     private var latencyActivity: NSObjectProtocol?
     private var hoverTimer: Timer?
@@ -101,11 +87,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     func applicationWillTerminate(_ notification: Notification) {
         updateManager.stop()
-        cancelAutoCollapseTimer()
         cancelPendingHover()
         cancelFollowUpClick()
         cancelPostClickVerify()
-        stopMainWindowMoveObserver()
         stopWorkspaceObservers()
         stopPermissionObservers()
         stopMonitoring()
@@ -185,15 +169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     private func setupStatusItem() {
         let defaults = UserDefaults.standard
-        isGroupCollapsed = defaults.bool(forKey: Config.groupCollapsedDefaultsKey)
-        if defaults.object(forKey: Config.autoCollapseDefaultsKey) != nil {
-            isAutoCollapseEnabled = defaults.bool(forKey: Config.autoCollapseDefaultsKey)
-        } else {
-            isAutoCollapseEnabled = true
-        }
+        defaults.removeObject(forKey: "DoubleThink.isGroupCollapsed")
+        defaults.removeObject(forKey: "DoubleThink.isAutoCollapseEnabled")
+        defaults.removeObject(forKey: "NSStatusItem Preferred Position DoubleThinkSpacer")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.autosaveName = Config.mainAutosaveName
         if let button = item.button {
             let image = NSImage(systemSymbolName: "brain", accessibilityDescription: "DoubleThink")
             image?.isTemplate = true
@@ -201,26 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            if let window = button.window {
-                mainWindowMoveObserver = NotificationCenter.default.addObserver(
-                    forName: NSWindow.didMoveNotification,
-                    object: window,
-                    queue: .main
-                ) { [weak self] _ in
-                    self?.handleMainStatusItemMoved()
-                }
-            }
+            button.toolTip = "DoubleThink — Click for controls"
         }
         statusItem = item
         setupControlPopover()
-        createSpacerItem()
         updateStatusItemUI()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.ensureSpacerPositionedLeftOfMainItem()
-            self.applySpacerCollapseState()
-            self.refreshStatusItemsIfNeeded(force: true)
-        }
     }
 
     private func setupControlPopover() {
@@ -228,22 +193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             updateManager: updateManager,
             isAccessibilityTrusted: AXIsProcessTrusted(),
             isHoverEnabled: isHoverEnabled,
-            supportsGrouping: true,
-            isGroupCollapsed: isGroupCollapsed,
-            isAutoCollapseEnabled: isAutoCollapseEnabled,
             isLaunchAtLoginEnabled: SMAppService.mainApp.status == .enabled
         )
         model.onSetHoverEnabled = { [weak self] enabled in
             self?.setHoverEnabled(enabled)
-        }
-        model.onSetGroupCollapsed = { [weak self] collapsed in
-            guard let self else { return }
-            self.expandedViaHover = false
-            self.cancelAutoCollapseTimer()
-            self.setGroupedItemsCollapsed(collapsed, viaHover: false)
-        }
-        model.onSetAutoCollapseEnabled = { [weak self] enabled in
-            self?.setAutoCollapseEnabled(enabled)
         }
         model.onSetLaunchAtLoginEnabled = { [weak self] enabled in
             self?.setLaunchAtLoginEnabled(enabled)
@@ -273,114 +226,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         controlPopover = popover
     }
 
-    private func createSpacerItem() {
-        if let existing = spacerItem {
-            NSStatusBar.system.removeStatusItem(existing)
-            spacerItem = nil
-        }
-
-        let spacer = NSStatusBar.system.statusItem(withLength: Config.expandedSpacerLength)
-        spacer.autosaveName = Config.spacerAutosaveName
-        configureSpacerButton(spacer, collapsed: false)
-        spacerItem = spacer
-    }
-
-    private func configureSpacerButton(_ spacer: NSStatusItem, collapsed: Bool) {
-        guard let button = spacer.button else { return }
-        if collapsed {
-            button.title = ""
-            button.attributedTitle = NSAttributedString(string: "")
-        } else {
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
-                .foregroundColor: NSColor.tertiaryLabelColor
-            ]
-            button.attributedTitle = NSAttributedString(string: "•", attributes: attributes)
-        }
-        button.image = nil
-        button.isEnabled = false
-        button.window?.ignoresMouseEvents = true
-    }
-
-    private func computedCollapsedSpacerLength() -> CGFloat {
-        guard let mainWindow = statusItem?.button?.window else {
-            return 420
-        }
-        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
-        let screen = MenuBarGeometry.screenContaining(point: mainWindow.frame.origin, screens: screens)
-            ?? NSScreen.main.map(ScreenMetrics.init(screen:))
-        guard let screen else {
-            return 420
-        }
-        return MenuBarGeometry.collapsedSpacerLength(
-            for: screen,
-            mainFrame: mainWindow.frame,
-            expandedLength: Config.expandedSpacerLength
-        )
-    }
-
-    private func applySpacerCollapseState() {
-        guard let spacer = spacerItem else { return }
-        if isGroupCollapsed {
-            configureSpacerButton(spacer, collapsed: true)
-            spacer.length = computedCollapsedSpacerLength()
-        } else {
-            configureSpacerButton(spacer, collapsed: false)
-            spacer.length = Config.expandedSpacerLength
-        }
-    }
-
-    private func stopMainWindowMoveObserver() {
-        if let observer = mainWindowMoveObserver {
-            NotificationCenter.default.removeObserver(observer)
-            mainWindowMoveObserver = nil
-        }
-    }
-
-    private func handleMainStatusItemMoved() {
-        if isGroupCollapsed {
-            applySpacerCollapseState()
-        } else {
-            ensureSpacerPositionedLeftOfMainItem()
-        }
-        refreshStatusItemsIfNeeded(force: true)
-    }
-
-    private func ensureSpacerPositionedLeftOfMainItem() {
-        guard !isGroupCollapsed,
-              let mainWindow = statusItem?.button?.window,
-              let spacerWindow = spacerItem?.button?.window,
-              mainWindow.frame.width > 0,
-              spacerWindow.frame.width > 0 else {
-            return
-        }
-
-        // If the user Cmd-dragged DoubleThink's brain icon across other items and left the spacer
-        // on the right side, re-anchor the spacer immediately to the left of the brain icon.
-        if !MenuBarGeometry.isSpacerPositionedLeftOfMainItem(
-            spacerFrame: spacerWindow.frame,
-            mainFrame: mainWindow.frame
-        ) {
-            let defaults = UserDefaults.standard
-            let mainPosKey = "NSStatusItem Preferred Position \(Config.mainAutosaveName)"
-            let spacerPosKey = "NSStatusItem Preferred Position \(Config.spacerAutosaveName)"
-            if let mainPos = defaults.object(forKey: mainPosKey) as? Double {
-                defaults.set(mainPos + 1.0, forKey: spacerPosKey)
-            } else {
-                defaults.removeObject(forKey: spacerPosKey)
-            }
-            createSpacerItem()
-            applySpacerCollapseState()
-        }
-    }
-
     private func updateStatusItemUI() {
         syncInterfaceModel()
 
         if let button = statusItem?.button {
             button.appearsDisabled = !isHoverEnabled
-            let groupState = isGroupCollapsed ? "Grouped items hidden" : "Grouped items visible"
-            button.toolTip = "DoubleThink (\(groupState)) — Click for controls • Right-click to toggle group"
         }
     }
 
@@ -388,57 +238,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         guard let interfaceModel else { return }
         interfaceModel.isAccessibilityTrusted = AXIsProcessTrusted()
         interfaceModel.isHoverEnabled = isHoverEnabled
-        interfaceModel.isGroupCollapsed = isGroupCollapsed
-        interfaceModel.isAutoCollapseEnabled = isAutoCollapseEnabled
-        interfaceModel.groupedItemsCount = countGroupedItemsLeftOfBrain()
         interfaceModel.isLaunchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
     }
 
-    private func countGroupedItemsLeftOfBrain() -> Int {
-        guard let mainWindow = statusItem?.button?.window else { return 0 }
-        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
-        guard let screen = MenuBarGeometry.screenContaining(point: mainWindow.frame.origin, screens: screens),
-              let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens) else {
-            return 0
-        }
-        let mainMinX = mainWindow.frame.minX
-        let spacerMinX = spacerItem?.button?.window?.frame.minX ?? mainMinX
-        let boundaryX = min(mainMinX, spacerMinX)
-        let currentPID = ProcessInfo.processInfo.processIdentifier
-        let rightTrackMinX = screen.auxiliaryTopRightArea?.minX ?? screen.frame.midX
-        let menuTopY = primaryHeight - screen.frame.maxY
-
-        return cachedStatusItems.filter { item in
-            item.ownerPID != currentPID &&
-            item.rect.midX >= rightTrackMinX &&
-            item.rect.midX < boundaryX &&
-            item.rect.minY <= menuTopY + screen.menuBarHeight + 8
-        }.count
-    }
-
     @objc private func handleStatusItemClick(_ sender: Any?) {
-        let currentEvent = NSApp.currentEvent
-        let isSecondary = currentEvent?.type == .rightMouseUp ||
-                          currentEvent?.type == .rightMouseDown ||
-                          (currentEvent?.modifierFlags.contains(.control) ?? false)
-        if isSecondary {
-            closeControlPopover()
-            expandedViaHover = false
-            cancelAutoCollapseTimer()
-            setGroupedItemsCollapsed(!isGroupCollapsed, viaHover: false)
-            return
-        }
         toggleControlPopover()
-    }
-
-    private func setAutoCollapseEnabled(_ enabled: Bool) {
-        guard isAutoCollapseEnabled != enabled else { return }
-        isAutoCollapseEnabled = enabled
-        UserDefaults.standard.set(isAutoCollapseEnabled, forKey: Config.autoCollapseDefaultsKey)
-        if !isAutoCollapseEnabled {
-            cancelAutoCollapseTimer()
-        }
-        updateStatusItemUI()
     }
 
     private func toggleControlPopover() {
@@ -454,7 +258,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             return
         }
         guard !popover.isShown else { return }
-        cancelAutoCollapseTimer()
         updateStatusItemUI()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
@@ -502,72 +305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         updateManager.start()
     }
 
-    private func setGroupedItemsCollapsed(_ collapsed: Bool, viaHover: Bool) {
-        isGroupCollapsed = collapsed
-        expandedViaHover = (!collapsed && viaHover)
-        suppressOwnMenuUntilLeavingMainItem = (!collapsed && viaHover)
-        UserDefaults.standard.set(collapsed, forKey: Config.groupCollapsedDefaultsKey)
-
-        if collapsed {
-            cancelAutoCollapseTimer()
-            ensureSpacerPositionedLeftOfMainItem()
-            applySpacerCollapseState()
-        } else {
-            applySpacerCollapseState()
-            ensureSpacerPositionedLeftOfMainItem()
-        }
-
-        updateStatusItemUI()
-        refreshStatusItemsIfNeeded(force: true)
-    }
-
-    private func scheduleAutoCollapseIfNeeded() {
-        guard expandedViaHover, isAutoCollapseEnabled, !isGroupCollapsed else {
-            return
-        }
-        cancelAutoCollapseTimer()
-        let timer = Timer(timeInterval: Config.autoCollapseDelay, repeats: false) { [weak self] _ in
-            self?.attemptAutoCollapse()
-        }
-        timer.tolerance = 0.05
-        RunLoop.main.add(timer, forMode: .common)
-        autoCollapseTimer = timer
-    }
-
-    private func cancelAutoCollapseTimer() {
-        autoCollapseTimer?.invalidate()
-        autoCollapseTimer = nil
-    }
-
-    private func attemptAutoCollapse() {
-        autoCollapseTimer = nil
-        guard expandedViaHover, isAutoCollapseEnabled, !isGroupCollapsed else {
-            return
-        }
-
-        let mouseLoc = NSEvent.mouseLocation
-        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
-        if let screen = effectiveScreenMetrics(containing: mouseLoc, screens: screens) {
-            if MenuBarGeometry.isPointInMenuBar(mouseLoc, screen: screen) {
-                return
-            }
-            if isOwnMenuOpen || !currentOpenMenus(for: screen).isEmpty {
-                let retryTimer = Timer(timeInterval: Config.autoCollapseRetryDelay, repeats: false) { [weak self] _ in
-                    self?.attemptAutoCollapse()
-                }
-                retryTimer.tolerance = 0.05
-                RunLoop.main.add(retryTimer, forMode: .common)
-                autoCollapseTimer = retryTimer
-                return
-            }
-        }
-
-        setGroupedItemsCollapsed(true, viaHover: false)
-    }
-
     func popoverWillShow(_ notification: Notification) {
         isOwnMenuOpen = true
-        cancelAutoCollapseTimer()
         updateStatusItemUI()
         startPopoverRefreshTimer()
     }
@@ -576,7 +315,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         isOwnMenuOpen = false
         stopPopoverRefreshTimer()
         updateStatusItemUI()
-        scheduleAutoCollapseIfNeeded()
     }
 
     private func setHoverEnabled(_ enabled: Bool) {
@@ -587,12 +325,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if isHoverEnabled {
             beginLowLatencyActivityIfNeeded()
         } else {
-            cancelAutoCollapseTimer()
             interactionGeneration &+= 1
             isRightBarScrubActive = false
             clockToggleCooldownUntil = 0
             suppressStationaryRetriggerOrigin = nil
-            suppressOwnMenuUntilLeavingMainItem = false
             cancelPendingHover()
             cancelFollowUpClick()
             cancelPostClickVerify()
@@ -850,15 +586,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             isRightBarScrubActive = false
             clockToggleCooldownUntil = 0
             suppressStationaryRetriggerOrigin = nil
-            suppressOwnMenuUntilLeavingMainItem = false
             clearLastTrigger()
             cancelPendingHover()
             cancelFollowUpClick()
             cancelPostClickVerify()
-            scheduleAutoCollapseIfNeeded()
             return
         }
-        cancelAutoCollapseTimer()
 
         if let stationaryOrigin = suppressStationaryRetriggerOrigin,
            !MenuBarGeometry.isWithinRadius(mouseLoc, stationaryOrigin, radius: Config.stationaryShiftGuardRadius) {
@@ -868,10 +601,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let isInRight = MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen)
         let cgPoint = cgPointFromAppKit(mouseLoc, screens: screens)
         let currentItem = isInRight ? rightStatusItem(at: cgPoint, allowRefresh: true) : nil
-        let currentPID = ProcessInfo.processInfo.processIdentifier
-        if currentItem?.ownerPID != currentPID {
-            suppressOwnMenuUntilLeavingMainItem = false
-        }
 
         if currentItem != nil && !isClockItem(currentItem, screenWidth: screen.frame.width) {
             clockToggleCooldownUntil = 0
@@ -1256,19 +985,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         lastTriggerLocation = location
         lastTriggeredItem = item
         isRightBarScrubActive = true
-
-        if isGroupCollapsed {
-            setGroupedItemsCollapsed(false, viaHover: true)
-            return
-        }
-
-        if MenuBarGeometry.shouldSuppressOwnMenuOnHover(
-            isGroupCollapsed: isGroupCollapsed,
-            suppressOwnMenuUntilLeaving: suppressOwnMenuUntilLeavingMainItem
-        ) {
-            return
-        }
-
         openOwnMenu()
     }
 
@@ -1443,26 +1159,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         }
 
         let isInRight = MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen)
-        if isGroupCollapsed,
-           isInRight,
-           let mainItem = ownMenuBarStatusItem(),
-           MenuBarGeometry.isPointInCollapsedSpacerArea(
-               cgPoint: cgPoint,
-               mainItemRect: mainItem.rect,
-               isGroupCollapsed: isGroupCollapsed
-           ) {
-            return nil
-        }
-
-        let currentPID = ProcessInfo.processInfo.processIdentifier
-        if currentItem?.ownerPID == currentPID,
-           !isGroupCollapsed,
-           MenuBarGeometry.shouldSuppressOwnMenuOnHover(
-               isGroupCollapsed: isGroupCollapsed,
-               suppressOwnMenuUntilLeaving: suppressOwnMenuUntilLeavingMainItem
-           ) {
-            return nil
-        }
 
         if isClockTarget(currentItem, cgPoint: cgPoint, screen: screen, screens: screens),
            ProcessInfo.processInfo.systemUptime < clockToggleCooldownUntil {

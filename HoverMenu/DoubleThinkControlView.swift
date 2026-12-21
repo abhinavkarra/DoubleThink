@@ -24,16 +24,10 @@ struct VisualEffectBlur: NSViewRepresentable {
 final class DoubleThinkInterfaceModel: ObservableObject {
     @Published var isAccessibilityTrusted: Bool
     @Published var isHoverEnabled: Bool
-    @Published var supportsGrouping: Bool
-    @Published var isGroupCollapsed: Bool
-    @Published var isAutoCollapseEnabled: Bool
-    @Published var groupedItemsCount: Int
     @Published var isLaunchAtLoginEnabled: Bool
 
     let updateManager: UpdateManager
     var onSetHoverEnabled: ((Bool) -> Void)?
-    var onSetGroupCollapsed: ((Bool) -> Void)?
-    var onSetAutoCollapseEnabled: ((Bool) -> Void)?
     var onSetLaunchAtLoginEnabled: ((Bool) -> Void)?
     var onOpenAccessibilitySettings: (() -> Void)?
     var onRelaunch: (() -> Void)?
@@ -43,19 +37,11 @@ final class DoubleThinkInterfaceModel: ObservableObject {
         updateManager: UpdateManager,
         isAccessibilityTrusted: Bool,
         isHoverEnabled: Bool,
-        supportsGrouping: Bool,
-        isGroupCollapsed: Bool,
-        isAutoCollapseEnabled: Bool,
-        groupedItemsCount: Int = 0,
         isLaunchAtLoginEnabled: Bool
     ) {
         self.updateManager = updateManager
         self.isAccessibilityTrusted = isAccessibilityTrusted
         self.isHoverEnabled = isHoverEnabled
-        self.supportsGrouping = supportsGrouping
-        self.isGroupCollapsed = isGroupCollapsed
-        self.isAutoCollapseEnabled = isAutoCollapseEnabled
-        self.groupedItemsCount = groupedItemsCount
         self.isLaunchAtLoginEnabled = isLaunchAtLoginEnabled
     }
 }
@@ -74,16 +60,12 @@ struct DoubleThinkControlView: View {
 
             hoverControlCard
 
-            if model.supportsGrouping {
-                groupingCard
-            }
-
             updatesCard
 
             footerSection
         }
         .padding(14)
-        .frame(width: 334)
+        .frame(width: 330)
         .background(VisualEffectBlur(material: .popover, blendingMode: .behindWindow, state: .active))
     }
 
@@ -208,63 +190,6 @@ struct DoubleThinkControlView: View {
             }
             .toggleStyle(.switch)
             .controlSize(.small)
-        }
-    }
-
-    private var groupingCard: some View {
-        sectionCard {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Label("Menu Bar Grouping", systemImage: "square.stack.3d.up")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text(groupingStatusText)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule()
-                                .fill(Color.primary.opacity(0.07))
-                                .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
-                        )
-                }
-
-                Button {
-                    model.onSetGroupCollapsed?(!model.isGroupCollapsed)
-                } label: {
-                    Label(
-                        model.isGroupCollapsed ? "Show Grouped Items" : "Hide Grouped Items",
-                        systemImage: model.isGroupCollapsed ? "eye" : "eye.slash"
-                    )
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Divider()
-                    .opacity(0.45)
-
-                Toggle(isOn: Binding(
-                    get: { model.isAutoCollapseEnabled },
-                    set: { model.onSetAutoCollapseEnabled?($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Auto-Hide Grouped Items")
-                            .font(.subheadline)
-                        Text("Collapse again after leaving the menu bar")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-
-                Text(groupingTipText)
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 
@@ -419,23 +344,6 @@ struct DoubleThinkControlView: View {
 
     private var channelBadgeTitle: String {
         UpdateManager.currentAppVersion().isPrerelease ? "Experiments" : "Stable"
-    }
-
-    private var groupingStatusText: String {
-        if model.isGroupCollapsed {
-            return "Hidden"
-        }
-        if model.groupedItemsCount > 0 {
-            return "\(model.groupedItemsCount) Grouped"
-        }
-        return "Visible"
-    }
-
-    private var groupingTipText: String {
-        if !model.isGroupCollapsed && model.groupedItemsCount == 0 {
-            return "Hold ⌘ and drag icons to the left of the • divider next to Brain to group them."
-        }
-        return "Hold ⌘ and drag icons left of the • divider to include them in the hidden group."
     }
 
     private func sectionCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {

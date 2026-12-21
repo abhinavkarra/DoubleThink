@@ -573,49 +573,6 @@ enum MenuBarGeometry {
         cgPoint.y <= screenFrameCG.minY + cornerSize
     }
 
-    /// Computes a spacer length that fits strictly within the right menu bar track so WindowServer
-    /// pushes all status items left of the spacer offscreen/behind the notch rather than discarding the spacer itself.
-    static func collapsedSpacerLength(
-        for screen: ScreenMetrics,
-        mainFrame: CGRect,
-        expandedLength: CGFloat = 14
-    ) -> CGFloat {
-        if let rightArea = screen.auxiliaryTopRightArea, !rightArea.isEmpty {
-            let maxAllowed = max(240, floor(rightArea.width - 24))
-            let distanceToNotch = max(0, mainFrame.minX - rightArea.minX)
-            let desired = ceil(distanceToNotch + 28)
-            return min(maxAllowed, max(max(expandedLength + 200, 280), desired))
-        }
-
-        let maxAllowed = max(320, floor(screen.frame.width * 0.65))
-        let distanceToLeft = max(0, mainFrame.minX - screen.frame.minX)
-        let desired = ceil(distanceToLeft + 28)
-        return min(maxAllowed, max(320, desired))
-    }
-
-    /// Verifies that the hidden collapse spacer sits immediately to the left of DoubleThink's main icon.
-    static func isSpacerPositionedLeftOfMainItem(spacerFrame: CGRect, mainFrame: CGRect) -> Bool {
-        spacerFrame.maxX <= mainFrame.minX + 2
-    }
-
-    /// Returns `true` when `cgPoint` lies to the left of DoubleThink's main icon while grouped items are collapsed.
-    static func isPointInCollapsedSpacerArea(
-        cgPoint: CGPoint,
-        mainItemRect: CGRect,
-        isGroupCollapsed: Bool
-    ) -> Bool {
-        isGroupCollapsed && cgPoint.x < mainItemRect.minX
-    }
-
-    /// Determines whether hovering DoubleThink's own brain icon should skip opening its settings menu
-    /// (for instance, right after expanding grouped items inline via hover).
-    static func shouldSuppressOwnMenuOnHover(
-        isGroupCollapsed: Bool,
-        suppressOwnMenuUntilLeaving: Bool
-    ) -> Bool {
-        isGroupCollapsed || suppressOwnMenuUntilLeaving
-    }
-
     /// Determines how a post-dismiss switch check should proceed once a click was sent while a menu was open.
     static func followUpDecision(
         openMenus: [OpenMenuWindow],
