@@ -1,4 +1,25 @@
+import AppKit
 import SwiftUI
+
+struct VisualEffectBlur: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .popover
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var state: NSVisualEffectView.State = .active
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = state
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+        nsView.state = state
+    }
+}
 
 final class DoubleThinkInterfaceModel: ObservableObject {
     @Published var isAccessibilityTrusted: Bool
@@ -6,6 +27,7 @@ final class DoubleThinkInterfaceModel: ObservableObject {
     @Published var supportsGrouping: Bool
     @Published var isGroupCollapsed: Bool
     @Published var isAutoCollapseEnabled: Bool
+    @Published var groupedItemsCount: Int
     @Published var isLaunchAtLoginEnabled: Bool
 
     let updateManager: UpdateManager
@@ -24,6 +46,7 @@ final class DoubleThinkInterfaceModel: ObservableObject {
         supportsGrouping: Bool,
         isGroupCollapsed: Bool,
         isAutoCollapseEnabled: Bool,
+        groupedItemsCount: Int = 0,
         isLaunchAtLoginEnabled: Bool
     ) {
         self.updateManager = updateManager
@@ -32,6 +55,7 @@ final class DoubleThinkInterfaceModel: ObservableObject {
         self.supportsGrouping = supportsGrouping
         self.isGroupCollapsed = isGroupCollapsed
         self.isAutoCollapseEnabled = isAutoCollapseEnabled
+        self.groupedItemsCount = groupedItemsCount
         self.isLaunchAtLoginEnabled = isLaunchAtLoginEnabled
     }
 }
@@ -41,7 +65,7 @@ struct DoubleThinkControlView: View {
     @ObservedObject var updateManager: UpdateManager
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             headerSection
 
             if !model.isAccessibilityTrusted {
@@ -59,15 +83,19 @@ struct DoubleThinkControlView: View {
             footerSection
         }
         .padding(14)
-        .frame(width: 332)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(width: 334)
+        .background(VisualEffectBlur(material: .popover, blendingMode: .behindWindow, state: .active))
     }
 
     private var headerSection: some View {
         HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.14))
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(Color.white.opacity(0.22), lineWidth: 0.75)
+                    )
                     .frame(width: 34, height: 34)
                 Image(systemName: "brain")
                     .font(.system(size: 16, weight: .semibold))
@@ -111,9 +139,12 @@ struct DoubleThinkControlView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(tint.opacity(0.14))
+        .background(
+            Capsule()
+                .fill(tint.opacity(0.16))
+                .overlay(Capsule().stroke(tint.opacity(0.28), lineWidth: 0.5))
+        )
         .foregroundColor(tint == .secondary ? .secondary : tint)
-        .clipShape(Capsule())
     }
 
     private var accessibilityWarningCard: some View {
@@ -152,12 +183,12 @@ struct DoubleThinkControlView: View {
         }
         .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.orange.opacity(0.10))
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.orange.opacity(0.12))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.orange.opacity(0.32), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 0.75)
         )
     }
 
@@ -187,13 +218,16 @@ struct DoubleThinkControlView: View {
                     Label("Menu Bar Grouping", systemImage: "square.stack.3d.up")
                         .font(.subheadline.weight(.medium))
                     Spacer()
-                    Text(model.isGroupCollapsed ? "Hidden" : "Visible")
+                    Text(groupingStatusText)
                         .font(.caption2.weight(.semibold))
                         .foregroundColor(.secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.14))
-                        .clipShape(Capsule())
+                        .background(
+                            Capsule()
+                                .fill(Color.primary.opacity(0.07))
+                                .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
+                        )
                 }
 
                 Button {
@@ -209,6 +243,7 @@ struct DoubleThinkControlView: View {
                 .controlSize(.small)
 
                 Divider()
+                    .opacity(0.45)
 
                 Toggle(isOn: Binding(
                     get: { model.isAutoCollapseEnabled },
@@ -225,9 +260,10 @@ struct DoubleThinkControlView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
 
-                Text("Hold ⌘ and drag icons to the left of Brain to group them.")
+                Text(groupingTipText)
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -244,8 +280,11 @@ struct DoubleThinkControlView: View {
                         .foregroundColor(updateManager.isDeveloperModeEnabled ? .purple : .secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background((updateManager.isDeveloperModeEnabled ? Color.purple : Color.secondary).opacity(0.14))
-                        .clipShape(Capsule())
+                        .background(
+                            Capsule()
+                                .fill((updateManager.isDeveloperModeEnabled ? Color.purple : Color.primary).opacity(0.10))
+                                .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
+                        )
                 }
 
                 if updateManager.isChecking || updateManager.isInstalling {
@@ -281,7 +320,7 @@ struct DoubleThinkControlView: View {
                     .padding(8)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.accentColor.opacity(0.10))
+                            .fill(Color.accentColor.opacity(0.12))
                     )
                 } else if let summary = updateManager.lastCheckSummary {
                     HStack(spacing: 6) {
@@ -306,6 +345,7 @@ struct DoubleThinkControlView: View {
                 .disabled(updateManager.isChecking || updateManager.isInstalling)
 
                 Divider()
+                    .opacity(0.45)
 
                 Toggle(isOn: Binding(
                     get: { updateManager.isAutomaticUpdatesEnabled },
@@ -381,17 +421,38 @@ struct DoubleThinkControlView: View {
         UpdateManager.currentAppVersion().isPrerelease ? "Experiments" : "Stable"
     }
 
+    private var groupingStatusText: String {
+        if model.isGroupCollapsed {
+            return "Hidden"
+        }
+        if model.groupedItemsCount > 0 {
+            return "\(model.groupedItemsCount) Grouped"
+        }
+        return "Visible"
+    }
+
+    private var groupingTipText: String {
+        if !model.isGroupCollapsed && model.groupedItemsCount == 0 {
+            return "Hold ⌘ and drag icons to the left of the • divider next to Brain to group them."
+        }
+        return "Hold ⌘ and drag icons left of the • divider to include them in the hidden group."
+    }
+
     private func sectionCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(.thinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.white.opacity(0.05))
+                    )
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(Color.primary.opacity(0.11), lineWidth: 0.75)
             )
     }
 }
