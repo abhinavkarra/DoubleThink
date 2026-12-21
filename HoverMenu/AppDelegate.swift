@@ -3,8 +3,9 @@ import Cocoa
 import CoreGraphics
 import os
 import ServiceManagement
+import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     private enum Config {
         static let hoverDelay: TimeInterval = 0.11
         static let scrubHoverDelay: TimeInterval = 0.025
@@ -41,15 +42,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let updateManager = UpdateManager()
     private var statusItem: NSStatusItem?
     private var spacerItem: NSStatusItem?
-    private var statusMenu: NSMenu?
-    private var toggleGroupMenuItem: NSMenuItem?
-    private var autoCollapseMenuItem: NSMenuItem?
-    private var toggleHoverMenuItem: NSMenuItem?
+    private var controlPopover: NSPopover?
+    private var interfaceModel: DoubleThinkInterfaceModel?
+    private var popoverRefreshTimer: Timer?
     private var mainWindowMoveObserver: NSObjectProtocol?
     private var autoCollapseTimer: Timer?
-    private var checkUpdatesMenuItem: NSMenuItem?
-    private var autoUpdatesMenuItem: NSMenuItem?
-    private var developerModeMenuItem: NSMenuItem?
     private var isHoverEnabled = true
     private var isGroupCollapsed = false
     private var isAutoCollapseEnabled = true
@@ -214,67 +211,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         statusItem = item
-
-        let menu = NSMenu()
-
-        let headerTitle = "DoubleThink v\(UpdateManager.currentAppVersion().displayString)"
-        let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
-        headerItem.isEnabled = false
-        menu.addItem(headerItem)
-
-        menu.addItem(.separator())
-
-        let groupItem = NSMenuItem(title: "Hide Grouped Items", action: #selector(toggleGroupedItemsFromMenu), keyEquivalent: "")
-        groupItem.target = self
-        menu.addItem(groupItem)
-        toggleGroupMenuItem = groupItem
-
-        let autoHideItem = NSMenuItem(title: "Auto-Hide Grouped Items", action: #selector(toggleAutoCollapse), keyEquivalent: "")
-        autoHideItem.target = self
-        menu.addItem(autoHideItem)
-        autoCollapseMenuItem = autoHideItem
-
-        let hintItem = NSMenuItem(title: "⌘-drag icons left of Brain to group", action: nil, keyEquivalent: "")
-        hintItem.isEnabled = false
-        menu.addItem(hintItem)
-
-        menu.addItem(.separator())
-
-        let toggleItem = NSMenuItem(title: "Hover Enabled", action: #selector(toggleHoverEnabled), keyEquivalent: "")
-        toggleItem.target = self
-        toggleItem.state = .on
-        menu.addItem(toggleItem)
-        toggleHoverMenuItem = toggleItem
-
-        menu.addItem(.separator())
-
-        let checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesClicked), keyEquivalent: "")
-        checkUpdatesItem.target = self
-        menu.addItem(checkUpdatesItem)
-        checkUpdatesMenuItem = checkUpdatesItem
-
-        let autoUpdatesItem = NSMenuItem(title: "Automatic Updates", action: #selector(toggleAutomaticUpdates), keyEquivalent: "")
-        autoUpdatesItem.target = self
-        menu.addItem(autoUpdatesItem)
-        autoUpdatesMenuItem = autoUpdatesItem
-
-        let devModeItem = NSMenuItem(title: "Developer Mode (Experiments)", action: #selector(toggleDeveloperMode), keyEquivalent: "")
-        devModeItem.target = self
-        menu.addItem(devModeItem)
-        developerModeMenuItem = devModeItem
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(title: "Quit DoubleThink", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        menu.delegate = self
-        statusMenu = menu
-
+        setupControlPopover()
         createSpacerItem(collapsed: isGroupCollapsed)
         ensureSpacerPositionedLeftOfMainItem()
         updateStatusItemUI()
+    }
+
+    private func setupControlPopover() {
+        let model = DoubleThinkInterfaceModel(
+            updateManager: updateManager,
+            isAccessibilityTrusted: AXIsProcessTrusted(),
+            isHoverEnabled: isHoverEnabled,
+            supportsGrouping: true,
+            isGroupCollapsed: isGroupCollapsed,
+            isAutoCollapseEnabled: isAutoCollapseEnabled,
+            isLaunchAtLoginEnabled: SMAppService.mainApp.status == .enabled
+        )
+        model.onSetHoverEnabled = { [weak self] enabled in
+            self?.setHoverEnabled(enabled)
+        }
+        model.onSetGroupCollapsed = { [weak self] collapsed in
+            guard let self else { return }
+            self.expandedViaHover = false
+            self.cancelAutoCollapseTimer()
+            self.setGroupedItemsCollapsed(collapsed, viaHover: false)
+        }
+        model.onSetAutoCollapseEnabled = { [weak self] enabled in
+            self?.setAutoCollapseEnabled(enabled)
+        }
+        model.onSetLaunchAtLoginEnabled = { [weak self] enabled in
+            self?.setLaunchAtLoginEnabled(enabled)
+        }
+        model.onOpenAccessibilitySettings = { [weak self] in
+            self?.openAccessibilitySettings()
+        }
+        model.onRelaunch = { [weak self] in
+            self?.closeControlPopover()
+            self?.relaunchApp()
+        }
+        model.onQuit = { [weak self] in
+            self?.quitApp()
+        }
+        interfaceModel = model
+
+        let rootView = DoubleThinkControlView(model: model, updateManager: updateManager)
+        let hostingController = NSHostingController(rootView: rootView)
+        hostingController.sizingOptions = [.preferredContentSize]
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.contentViewController = hostingController
+        controlPopover = popover
     }
 
     private func createSpacerItem(collapsed: Bool) {
@@ -331,18 +320,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateStatusItemUI() {
-        toggleGroupMenuItem?.title = isGroupCollapsed ? "Show Grouped Items" : "Hide Grouped Items"
-        autoCollapseMenuItem?.state = isAutoCollapseEnabled ? .on : .off
-        toggleHoverMenuItem?.state = isHoverEnabled ? .on : .off
+        syncInterfaceModel()
 
         if let button = statusItem?.button {
             button.appearsDisabled = !isHoverEnabled
-            let modeHint = isHoverEnabled
-                ? "Click to toggle grouped items • Right-click for menu"
-                : "Click for menu"
             let groupState = isGroupCollapsed ? "Grouped items hidden" : "Grouped items visible"
-            button.toolTip = "DoubleThink (\(groupState)) — \(modeHint)"
+            button.toolTip = "DoubleThink (\(groupState)) — Click for controls • Right-click to toggle group"
         }
+    }
+
+    private func syncInterfaceModel() {
+        guard let interfaceModel else { return }
+        interfaceModel.isAccessibilityTrusted = AXIsProcessTrusted()
+        interfaceModel.isHoverEnabled = isHoverEnabled
+        interfaceModel.isGroupCollapsed = isGroupCollapsed
+        interfaceModel.isAutoCollapseEnabled = isAutoCollapseEnabled
+        interfaceModel.isLaunchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {
@@ -350,23 +343,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let isSecondary = currentEvent?.type == .rightMouseUp ||
                           currentEvent?.type == .rightMouseDown ||
                           (currentEvent?.modifierFlags.contains(.control) ?? false)
-        if isSecondary || !isHoverEnabled {
-            openOwnMenu()
+        if isSecondary {
+            closeControlPopover()
+            expandedViaHover = false
+            cancelAutoCollapseTimer()
+            setGroupedItemsCollapsed(!isGroupCollapsed, viaHover: false)
             return
         }
-        expandedViaHover = false
-        cancelAutoCollapseTimer()
-        setGroupedItemsCollapsed(!isGroupCollapsed, viaHover: false)
+        toggleControlPopover()
     }
 
-    @objc private func toggleGroupedItemsFromMenu() {
-        expandedViaHover = false
-        cancelAutoCollapseTimer()
-        setGroupedItemsCollapsed(!isGroupCollapsed, viaHover: false)
-    }
-
-    @objc private func toggleAutoCollapse() {
-        isAutoCollapseEnabled.toggle()
+    private func setAutoCollapseEnabled(_ enabled: Bool) {
+        guard isAutoCollapseEnabled != enabled else { return }
+        isAutoCollapseEnabled = enabled
         UserDefaults.standard.set(isAutoCollapseEnabled, forKey: Config.autoCollapseDefaultsKey)
         if !isAutoCollapseEnabled {
             cancelAutoCollapseTimer()
@@ -374,20 +363,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusItemUI()
     }
 
+    private func toggleControlPopover() {
+        if controlPopover?.isShown == true {
+            closeControlPopover()
+        } else {
+            openOwnMenu()
+        }
+    }
+
     private func openOwnMenu() {
-        guard let item = statusItem, let button = item.button, let menu = statusMenu else {
+        guard let button = statusItem?.button, let popover = controlPopover else {
             return
         }
+        guard !popover.isShown else { return }
         cancelAutoCollapseTimer()
         updateStatusItemUI()
-        item.menu = menu
-        button.performClick(nil)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    private func closeControlPopover() {
+        stopPopoverRefreshTimer()
+        if controlPopover?.isShown == true {
+            controlPopover?.performClose(nil)
+        }
+    }
+
+    private func startPopoverRefreshTimer() {
+        stopPopoverRefreshTimer()
+        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
+            self?.syncInterfaceModel()
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        popoverRefreshTimer = timer
+    }
+
+    private func stopPopoverRefreshTimer() {
+        popoverRefreshTimer?.invalidate()
+        popoverRefreshTimer = nil
+    }
+
+    private func openAccessibilitySettings() {
+        closeControlPopover()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func setupUpdater() {
-        updateManager.onStateChanged = { [weak self] in
-            self?.updateUpdaterMenuItems()
-        }
         updateManager.canInstallAutomaticallyNow = { [weak self] in
             guard let self, !self.isOwnMenuOpen else { return false }
             let mouseLoc = NSEvent.mouseLocation
@@ -399,40 +422,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         updateManager.start()
-        updateUpdaterMenuItems()
-    }
-
-    private func updateUpdaterMenuItems() {
-        if updateManager.isInstalling {
-            checkUpdatesMenuItem?.title = "Installing Update…"
-            checkUpdatesMenuItem?.isEnabled = false
-        } else if updateManager.isChecking {
-            checkUpdatesMenuItem?.title = "Checking for Updates…"
-            checkUpdatesMenuItem?.isEnabled = false
-        } else {
-            checkUpdatesMenuItem?.title = "Check for Updates…"
-            checkUpdatesMenuItem?.isEnabled = true
-        }
-        autoUpdatesMenuItem?.state = updateManager.isAutomaticUpdatesEnabled ? .on : .off
-        developerModeMenuItem?.state = updateManager.isDeveloperModeEnabled ? .on : .off
-    }
-
-    @objc private func checkForUpdatesClicked() {
-        updateManager.checkForUpdates(userInitiated: true)
-    }
-
-    @objc private func toggleAutomaticUpdates() {
-        updateManager.isAutomaticUpdatesEnabled.toggle()
-    }
-
-    @objc private func toggleDeveloperMode() {
-        let newValue = !updateManager.isDeveloperModeEnabled
-        updateManager.isDeveloperModeEnabled = newValue
-        if newValue {
-            updateManager.checkForUpdates(userInitiated: true)
-        } else if UpdateManager.currentAppVersion().isPrerelease {
-            updateManager.checkForUpdates(userInitiated: true, allowDowngradeToStable: true)
-        }
     }
 
     private func setGroupedItemsCollapsed(_ collapsed: Bool, viaHover: Bool) {
@@ -498,23 +487,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setGroupedItemsCollapsed(true, viaHover: false)
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        if menu === statusMenu {
-            isOwnMenuOpen = true
-            cancelAutoCollapseTimer()
-            updateStatusItemUI()
-        }
+    func popoverWillShow(_ notification: Notification) {
+        isOwnMenuOpen = true
+        cancelAutoCollapseTimer()
+        updateStatusItemUI()
+        startPopoverRefreshTimer()
     }
 
-    func menuDidClose(_ menu: NSMenu) {
-        if menu === statusMenu {
-            isOwnMenuOpen = false
-            statusItem?.menu = nil
-        }
+    func popoverDidClose(_ notification: Notification) {
+        isOwnMenuOpen = false
+        stopPopoverRefreshTimer()
+        updateStatusItemUI()
+        scheduleAutoCollapseIfNeeded()
     }
 
-    @objc private func toggleHoverEnabled() {
-        isHoverEnabled.toggle()
+    private func setHoverEnabled(_ enabled: Bool) {
+        guard isHoverEnabled != enabled else { return }
+        isHoverEnabled = enabled
         updateStatusItemUI()
 
         if isHoverEnabled {
@@ -532,6 +521,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             clearLastTrigger()
             endLowLatencyActivity()
         }
+    }
+
+    private func setLaunchAtLoginEnabled(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                if service.status != .enabled {
+                    try service.register()
+                }
+            } else if service.status == .enabled {
+                try service.unregister()
+            }
+        } catch {
+            logger.error("Unable to update Launch at Login: \(error.localizedDescription, privacy: .public)")
+        }
+        syncInterfaceModel()
     }
 
     @objc private func quitApp() {
@@ -931,9 +936,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let currentPID = ProcessInfo.processInfo.processIdentifier
         if isOwnMenuOpen, evaluation.statusItem?.ownerPID != currentPID {
-            statusMenu?.cancelTrackingWithoutAnimation()
+            closeControlPopover()
             isOwnMenuOpen = false
-            statusItem?.menu = nil
             lastTriggerLocation = evaluation.location
             lastTriggeredItem = evaluation.statusItem
             if isInRight {
