@@ -1,0 +1,112 @@
+name: Build and Release DoubleThink
+
+on:
+  push:
+    branches:
+      - main
+      - experiments
+      - "exp/**"
+      - "beta/**"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select active Xcode
+        run: |
+          XCODE_DEV=$(ls -d /Applications/Xcode*.app/Contents/Developer 2>/dev/null | tail -n 1)
+          if [ -n "$XCODE_DEV" ]; then
+            sudo xcode-select -s "$XCODE_DEV"
+          fi
+          xcodebuild -version
+
+      - name: Determine release version and channel
+        id: meta
+        shell: bash
+        run: |
+          MARKETING_VER=$(grep -m1 "MARKETING_VERSION =" HoverMenu.xcodeproj/project.pbxproj | sed -E 's/.*= ([^;]+);/\1/' | tr -d '[:space:]')
+          REF_NAME="${GITHUB_REF_NAME}"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$REF_NAME"
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          elif [[ "$REF_NAME" == "main" ]]; then
+            TAG="v${MARKETING_VER}"
+            PRERELEASE="false"
+          else
+            TAG="v${MARKETING_VER}-exp.${GITHUB_RUN_NUMBER}"
+            PRERELEASE="true"
+          fi
+
+          echo "marketing_version=${MARKETING_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Tag=${TAG}, Prerelease=${PRERELEASE}"
+
+      - name: Skip if stable tag already exists
+        id: tag_check
+        shell: bash
+        run: |
+          if gh release view "${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Run unit tests
+        if: steps.tag_check.outputs.exists == 'false'
+        run: |
+          xcodebuild -project HoverMenu.xcodeproj -scheme HoverMenu -configuration Debug -derivedDataPath /tmp/DerivedData -destination "platform=macOS,arch=arm64" CODE_SIGNING_ALLOWED=NO test
+
+      - name: Build DoubleThink Release app
+        if: steps.tag_check.outputs.exists == 'false'
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          RELEASE_TAG_ARG=""
+          if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+            RELEASE_TAG_ARG="$TAG"
+          fi
+          xcodebuild -project HoverMenu.xcodeproj -scheme HoverMenu -configuration Release -derivedDataPath /tmp/DerivedData -destination "platform=macOS,arch=arm64" CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION="${{ github.run_number }}" DOUBLETHINK_RELEASE_TAG="${RELEASE_TAG_ARG}" build
+          rm -rf dist && mkdir -p dist/dmg
+          cp -R /tmp/DerivedData/Build/Products/Release/DoubleThink.app dist/DoubleThink.app
+          codesign --force --deep --sign - dist/DoubleThink.app
+          ditto -c -k --sequesterRsrc --keepParent dist/DoubleThink.app dist/DoubleThink.zip
+          cp -R dist/DoubleThink.app dist/dmg/DoubleThink.app
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname DoubleThink -srcfolder dist/dmg -ov -format UDZO dist/DoubleThink.dmg
+          hdiutil verify dist/DoubleThink.dmg
+
+      - name: Publish GitHub Release
+        if: steps.tag_check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          PRERELEASE_FLAG=""
+          TITLE="DoubleThink ${TAG}"
+          if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+            PRERELEASE_FLAG="--prerelease"
+            TITLE="DoubleThink ${TAG} (Experimental)"
+          fi
+          gh release create "$TAG" dist/DoubleThink.dmg dist/DoubleThink.zip \
+            --title "$TITLE" \
+            --generate-notes \
+            $PRERELEASE_FLAG

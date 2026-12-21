@@ -631,4 +631,87 @@ final class MenuBarGeometryTests: XCTestCase {
             isCursorOverClockItem: true
         ))
     }
+
+    func testAppVersionParsingAndChannelSelection() {
+        let v102 = AppVersion(rawString: "v1.0.2")!
+        let v103 = AppVersion(rawString: "1.0.3")!
+        let v104Exp1 = AppVersion(rawString: "v1.0.4-exp.1")!
+        let v104Exp2 = AppVersion(rawString: "v1.0.4-exp.2")!
+        let v104Exp10 = AppVersion(rawString: "v1.0.4-exp.10")!
+        let v104Stable = AppVersion(rawString: "v1.0.4")!
+
+        XCTAssertTrue(v103 > v102)
+        XCTAssertTrue(v104Exp1 > v103)
+        XCTAssertTrue(v104Exp2 > v104Exp1)
+        XCTAssertTrue(v104Exp10 > v104Exp2)
+        XCTAssertTrue(v104Stable > v104Exp10)
+
+        let zipAsset = GitHubRelease.Asset(
+            name: "DoubleThink.zip",
+            browserDownloadURL: URL(string: "https://example.com/DoubleThink.zip")!,
+            size: 100
+        )
+        let dmgAsset = GitHubRelease.Asset(
+            name: "DoubleThink.dmg",
+            browserDownloadURL: URL(string: "https://example.com/DoubleThink.dmg")!,
+            size: 200
+        )
+
+        let stable103 = GitHubRelease(
+            tagName: "v1.0.3",
+            name: "DoubleThink v1.0.3",
+            body: nil,
+            prerelease: false,
+            draft: false,
+            htmlURL: nil,
+            assets: [dmgAsset, zipAsset]
+        )
+        let exp104 = GitHubRelease(
+            tagName: "v1.0.4-exp.1",
+            name: "DoubleThink v1.0.4-exp.1 (Experimental)",
+            body: nil,
+            prerelease: true,
+            draft: false,
+            htmlURL: nil,
+            assets: [dmgAsset, zipAsset]
+        )
+        let draft105 = GitHubRelease(
+            tagName: "v1.0.5",
+            name: "Draft",
+            body: nil,
+            prerelease: false,
+            draft: true,
+            htmlURL: nil,
+            assets: [zipAsset]
+        )
+
+        let releases = [draft105, exp104, stable103]
+
+        // Stable channel skips prereleases and drafts
+        XCTAssertNil(UpdateReleaseSelector.selectCandidate(
+            from: releases,
+            currentVersion: v103,
+            developerModeEnabled: false
+        ))
+
+        // Developer mode selects experimental prerelease and prefers .zip over .dmg
+        let devCandidate = UpdateReleaseSelector.selectCandidate(
+            from: releases,
+            currentVersion: v103,
+            developerModeEnabled: true
+        )
+        XCTAssertEqual(devCandidate?.version, v104Exp1)
+        XCTAssertEqual(devCandidate?.asset.name, "DoubleThink.zip")
+        XCTAssertEqual(devCandidate?.isDowngradeToStable, false)
+
+        // Turning Developer Mode OFF while on prerelease allows explicit switch back to Stable
+        let downgradeCandidate = UpdateReleaseSelector.selectCandidate(
+            from: releases,
+            currentVersion: v104Exp1,
+            developerModeEnabled: false,
+            allowDowngradeToStable: true
+        )
+        XCTAssertEqual(downgradeCandidate?.version, v103)
+        XCTAssertEqual(downgradeCandidate?.isDowngradeToStable, true)
+    }
 }
