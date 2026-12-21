@@ -31,8 +31,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItemQueryQueue = DispatchQueue(label: "com.doublethink.ax-status-items", qos: .userInteractive)
     private var nextEventNumber: Int64 = 1
 
+    private let updateManager = UpdateManager()
     private var statusItem: NSStatusItem?
     private var toggleHoverMenuItem: NSMenuItem?
+    private var checkUpdatesMenuItem: NSMenuItem?
+    private var autoUpdatesMenuItem: NSMenuItem?
+    private var developerModeMenuItem: NSMenuItem?
     private var isHoverEnabled = true
 
     private var latencyActivity: NSObjectProtocol?
@@ -74,12 +78,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         terminateDuplicateInstances()
         setupStatusItem()
+        setupUpdater()
         observeWorkspaceTransitions()
         registerLaunchAtLoginIfNeeded()
         requestAccessibilityAndStartMonitoring()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateManager.stop()
         cancelPendingHover()
         cancelFollowUpClick()
         cancelPostClickVerify()
@@ -171,13 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
 
-        let headerTitle: String
-        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-           !version.isEmpty {
-            headerTitle = "DoubleThink v\(version)"
-        } else {
-            headerTitle = "DoubleThink"
-        }
+        let headerTitle = "DoubleThink v\(UpdateManager.currentAppVersion().displayString)"
         let headerItem = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
         menu.addItem(headerItem)
@@ -192,6 +192,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        let checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesClicked), keyEquivalent: "")
+        checkUpdatesItem.target = self
+        menu.addItem(checkUpdatesItem)
+        checkUpdatesMenuItem = checkUpdatesItem
+
+        let autoUpdatesItem = NSMenuItem(title: "Automatic Updates", action: #selector(toggleAutomaticUpdates), keyEquivalent: "")
+        autoUpdatesItem.target = self
+        menu.addItem(autoUpdatesItem)
+        autoUpdatesMenuItem = autoUpdatesItem
+
+        let devModeItem = NSMenuItem(title: "Developer Mode (Experiments)", action: #selector(toggleDeveloperMode), keyEquivalent: "")
+        devModeItem.target = self
+        menu.addItem(devModeItem)
+        developerModeMenuItem = devModeItem
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(title: "Quit DoubleThink", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -199,6 +216,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         statusItem = item
+        updateUpdaterMenuItems()
+    }
+
+    private func setupUpdater() {
+        updateManager.onStateChanged = { [weak self] in
+            self?.updateUpdaterMenuItems()
+        }
+        updateManager.canInstallAutomaticallyNow = { [weak self] in
+            guard let self, !self.isOwnMenuOpen else { return false }
+            let mouseLoc = NSEvent.mouseLocation
+            let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
+            if let screen = self.effectiveScreenMetrics(containing: mouseLoc, screens: screens),
+               MenuBarGeometry.isPointInMenuBar(mouseLoc, screen: screen) {
+                return false
+            }
+            return true
+        }
+        updateManager.start()
+        updateUpdaterMenuItems()
+    }
+
+    private func updateUpdaterMenuItems() {
+        if updateManager.isInstalling {
+            checkUpdatesMenuItem?.title = "Installing Update…"
+            checkUpdatesMenuItem?.isEnabled = false
+        } else if updateManager.isChecking {
+            checkUpdatesMenuItem?.title = "Checking for Updates…"
+            checkUpdatesMenuItem?.isEnabled = false
+        } else {
+            checkUpdatesMenuItem?.title = "Check for Updates…"
+            checkUpdatesMenuItem?.isEnabled = true
+        }
+        autoUpdatesMenuItem?.state = updateManager.isAutomaticUpdatesEnabled ? .on : .off
+        developerModeMenuItem?.state = updateManager.isDeveloperModeEnabled ? .on : .off
+    }
+
+    @objc private func checkForUpdatesClicked() {
+        updateManager.checkForUpdates(userInitiated: true)
+    }
+
+    @objc private func toggleAutomaticUpdates() {
+        updateManager.isAutomaticUpdatesEnabled.toggle()
+    }
+
+    @objc private func toggleDeveloperMode() {
+        let newValue = !updateManager.isDeveloperModeEnabled
+        updateManager.isDeveloperModeEnabled = newValue
+        if newValue {
+            updateManager.checkForUpdates(userInitiated: true)
+        } else if UpdateManager.currentAppVersion().isPrerelease {
+            updateManager.checkForUpdates(userInitiated: true, allowDowngradeToStable: true)
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
