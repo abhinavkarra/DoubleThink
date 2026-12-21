@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         static let hoverTimerTolerance: TimeInterval = 0.002
         static let clickHoldDuration: TimeInterval = 0.012
         static let switchFollowUpDelay: TimeInterval = 0.025
-        static let maxSwitchWaitAttempts = 16
+        static let maxSwitchWaitAttempts = 30
         static let postClickVerifyDelay: TimeInterval = 0.09
         static let hoverJitterRadius: CGFloat = 4
         static let followUpCancelDistance: CGFloat = 12
@@ -22,9 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         static let clockToggleCooldown: TimeInterval = 0.65
         static let fadeWaitMinimumAlpha: Double = 0.45
         static let hotCornerExclusionSize: CGFloat = 6
+        static let clockFallbackRegionWidth: CGFloat = 150
         static let permissionPollInterval: TimeInterval = 1.0
         static let statusItemCacheTTL: TimeInterval = 0.25
-        static let collapsedSpacerLength: CGFloat = 4000
+        static let expandedSpacerLength: CGFloat = 14
         static let autoCollapseDelay: TimeInterval = 1.5
         static let autoCollapseRetryDelay: TimeInterval = 0.6
         static let mainAutosaveName = "DoubleThinkMain"
@@ -212,9 +213,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         }
         statusItem = item
         setupControlPopover()
-        createSpacerItem(collapsed: isGroupCollapsed)
-        ensureSpacerPositionedLeftOfMainItem()
+        createSpacerItem()
         updateStatusItemUI()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.ensureSpacerPositionedLeftOfMainItem()
+            self.applySpacerCollapseState()
+            self.refreshStatusItemsIfNeeded(force: true)
+        }
     }
 
     private func setupControlPopover() {
@@ -261,26 +267,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
+        popover.appearance = nil
         popover.delegate = self
         popover.contentViewController = hostingController
         controlPopover = popover
     }
 
-    private func createSpacerItem(collapsed: Bool) {
+    private func createSpacerItem() {
         if let existing = spacerItem {
             NSStatusBar.system.removeStatusItem(existing)
             spacerItem = nil
         }
 
-        let spacer = NSStatusBar.system.statusItem(withLength: collapsed ? Config.collapsedSpacerLength : 0)
+        let spacer = NSStatusBar.system.statusItem(withLength: Config.expandedSpacerLength)
         spacer.autosaveName = Config.spacerAutosaveName
-        if let button = spacer.button {
-            button.title = ""
-            button.image = nil
-            button.isEnabled = false
-            button.window?.ignoresMouseEvents = true
-        }
+        configureSpacerButton(spacer, collapsed: false)
         spacerItem = spacer
+    }
+
+    private func configureSpacerButton(_ spacer: NSStatusItem, collapsed: Bool) {
+        guard let button = spacer.button else { return }
+        if collapsed {
+            button.title = ""
+            button.attributedTitle = NSAttributedString(string: "")
+        } else {
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: NSColor.tertiaryLabelColor
+            ]
+            button.attributedTitle = NSAttributedString(string: "•", attributes: attributes)
+        }
+        button.image = nil
+        button.isEnabled = false
+        button.window?.ignoresMouseEvents = true
+    }
+
+    private func computedCollapsedSpacerLength() -> CGFloat {
+        guard let mainWindow = statusItem?.button?.window else {
+            return 420
+        }
+        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
+        let screen = MenuBarGeometry.screenContaining(point: mainWindow.frame.origin, screens: screens)
+            ?? NSScreen.main.map(ScreenMetrics.init(screen:))
+        guard let screen else {
+            return 420
+        }
+        return MenuBarGeometry.collapsedSpacerLength(
+            for: screen,
+            mainFrame: mainWindow.frame,
+            expandedLength: Config.expandedSpacerLength
+        )
+    }
+
+    private func applySpacerCollapseState() {
+        guard let spacer = spacerItem else { return }
+        if isGroupCollapsed {
+            configureSpacerButton(spacer, collapsed: true)
+            spacer.length = computedCollapsedSpacerLength()
+        } else {
+            configureSpacerButton(spacer, collapsed: false)
+            spacer.length = Config.expandedSpacerLength
+        }
     }
 
     private func stopMainWindowMoveObserver() {
@@ -291,13 +338,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     private func handleMainStatusItemMoved() {
-        ensureSpacerPositionedLeftOfMainItem()
+        if isGroupCollapsed {
+            applySpacerCollapseState()
+        } else {
+            ensureSpacerPositionedLeftOfMainItem()
+        }
         refreshStatusItemsIfNeeded(force: true)
     }
 
     private func ensureSpacerPositionedLeftOfMainItem() {
-        guard let mainWindow = statusItem?.button?.window,
-              let spacerWindow = spacerItem?.button?.window else {
+        guard !isGroupCollapsed,
+              let mainWindow = statusItem?.button?.window,
+              let spacerWindow = spacerItem?.button?.window,
+              mainWindow.frame.width > 0,
+              spacerWindow.frame.width > 0 else {
             return
         }
 
@@ -315,7 +369,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             } else {
                 defaults.removeObject(forKey: spacerPosKey)
             }
-            createSpacerItem(collapsed: isGroupCollapsed)
+            createSpacerItem()
+            applySpacerCollapseState()
         }
     }
 
@@ -335,7 +390,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         interfaceModel.isHoverEnabled = isHoverEnabled
         interfaceModel.isGroupCollapsed = isGroupCollapsed
         interfaceModel.isAutoCollapseEnabled = isAutoCollapseEnabled
+        interfaceModel.groupedItemsCount = countGroupedItemsLeftOfBrain()
         interfaceModel.isLaunchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+    }
+
+    private func countGroupedItemsLeftOfBrain() -> Int {
+        guard let mainWindow = statusItem?.button?.window else { return 0 }
+        let screens = NSScreen.screens.map(ScreenMetrics.init(screen:))
+        guard let screen = MenuBarGeometry.screenContaining(point: mainWindow.frame.origin, screens: screens),
+              let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens) else {
+            return 0
+        }
+        let mainMinX = mainWindow.frame.minX
+        let spacerMinX = spacerItem?.button?.window?.frame.minX ?? mainMinX
+        let boundaryX = min(mainMinX, spacerMinX)
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let rightTrackMinX = screen.auxiliaryTopRightArea?.minX ?? screen.frame.midX
+        let menuTopY = primaryHeight - screen.frame.maxY
+
+        return cachedStatusItems.filter { item in
+            item.ownerPID != currentPID &&
+            item.rect.midX >= rightTrackMinX &&
+            item.rect.midX < boundaryX &&
+            item.rect.minY <= menuTopY + screen.menuBarHeight + 8
+        }.count
     }
 
     @objc private func handleStatusItemClick(_ sender: Any?) {
@@ -433,9 +511,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if collapsed {
             cancelAutoCollapseTimer()
             ensureSpacerPositionedLeftOfMainItem()
-            spacerItem?.length = Config.collapsedSpacerLength
+            applySpacerCollapseState()
         } else {
-            spacerItem?.length = 0
+            applySpacerCollapseState()
             ensureSpacerPositionedLeftOfMainItem()
         }
 
@@ -970,7 +1048,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if isInRight {
             isRightBarScrubActive = true
         }
-        let targetIsClock = isClockItem(evaluation.statusItem, screenWidth: screen.frame.width)
+        let targetIsClock = isClockTarget(
+            evaluation.statusItem,
+            cgPoint: cgPoint,
+            screen: screen,
+            screens: evaluation.screens
+        )
 
         if !evaluation.openMenuWindowIDs.isEmpty {
             scheduleFollowUpOpenCheck(
@@ -1116,13 +1199,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             }
             lastTriggerLocation = currentLoc
             lastTriggeredItem = triggeredItem
-            if isClockItem(triggeredItem, screenWidth: screen.frame.width) {
+            let targetIsClock = isClockTarget(triggeredItem, cgPoint: cgPoint, screen: screen, screens: screens)
+            if targetIsClock {
                 clockToggleCooldownUntil = ProcessInfo.processInfo.systemUptime + Config.clockToggleCooldown
             }
             schedulePostClickVerify(
                 expectedLocation: currentLoc,
                 expectedItem: triggeredItem,
-                allowRecoveryRetry: true,
+                allowRecoveryRetry: !targetIsClock,
                 generation: generation
             )
 
@@ -1192,6 +1276,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         item.map { MenuBarGeometry.isClockStatusItem($0, screenWidth: screenWidth) } ?? false
     }
 
+    private func isClockTarget(
+        _ item: MenuBarStatusItem?,
+        cgPoint: CGPoint,
+        screen: ScreenMetrics,
+        screens: [ScreenMetrics]
+    ) -> Bool {
+        if let item {
+            return MenuBarGeometry.isClockStatusItem(item, screenWidth: screen.frame.width)
+        }
+        guard let primaryHeight = MenuBarGeometry.primaryScreenHeight(from: screens) else {
+            return false
+        }
+        let screenFrameCG = CGRect(
+            x: screen.frame.minX,
+            y: primaryHeight - screen.frame.maxY,
+            width: screen.frame.width,
+            height: screen.frame.height
+        )
+        return MenuBarGeometry.isPointInClockRegion(
+            cgPoint: cgPoint,
+            screenFrameCG: screenFrameCG,
+            clockRegionWidth: Config.clockFallbackRegionWidth
+        )
+    }
+
     private func schedulePostClickVerify(
         expectedLocation: CGPoint,
         expectedItem: MenuBarStatusItem?,
@@ -1228,7 +1337,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 screenWidth: screen.frame.width,
                 rightAreaMinX: screen.auxiliaryTopRightArea?.minX,
                 notchGapHorizontalRange: screen.notchGapHorizontalRange,
-                statusItemOwnerPIDs: Set(self.cachedStatusItems.map(\.ownerPID))
+                statusItemOwnerPIDs: Set(self.cachedStatusItems.map(\.ownerPID)),
+                popoverMinimumAlpha: 0.15
             )
             guard openMenus.isEmpty else {
                 return
@@ -1241,7 +1351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             }
             let currentItem = isInRight ? self.rightStatusItem(at: cgPoint, allowRefresh: false) : nil
             let effectiveItem = currentItem ?? expectedItem
-            let targetIsClock = self.isClockItem(effectiveItem, screenWidth: screen.frame.width)
+            let targetIsClock = self.isClockTarget(effectiveItem, cgPoint: cgPoint, screen: screen, screens: screens)
 
             // If clicking a non-Apple status item activated its app (e.g. a system monitor popover),
             // treat the switch as succeeded so it doesn't loop open and closed.
@@ -1354,7 +1464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             return nil
         }
 
-        if isClockItem(currentItem, screenWidth: screen.frame.width),
+        if isClockTarget(currentItem, cgPoint: cgPoint, screen: screen, screens: screens),
            ProcessInfo.processInfo.systemUptime < clockToggleCooldownUntil {
             return nil
         }
@@ -1438,9 +1548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if !openMenus.isEmpty {
             let isInRight = MenuBarGeometry.isPointInRightMenuBar(mouseLoc, screen: screen)
             let isOverAppleRight = isInRight && (currentItem?.isAppleItem ?? false)
-            let isOverClock = isInRight && currentItem.map {
-                MenuBarGeometry.isClockStatusItem($0, screenWidth: screen.frame.width)
-            } ?? false
+            let isOverClock = isInRight && isClockTarget(currentItem, cgPoint: cgPoint, screen: screen, screens: screens)
             if MenuBarGeometry.shouldSkipClickForOpenMenus(
                 openMenus: openMenus,
                 isInRightMenuBar: isInRight,
@@ -1636,9 +1744,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private static func queryRightSideStatusItems(excludingPID currentPID: pid_t) -> [MenuBarStatusItem] {
         var items: [MenuBarStatusItem] = []
 
+        let appleBundleIDs = [
+            "com.apple.MenuBarAgent",
+            "com.apple.controlcenter",
+            "com.apple.systemuiserver"
+        ]
         let agentPIDs = Set(
-            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent")
-                .map(\.processIdentifier)
+            appleBundleIDs.flatMap { bundleID in
+                NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                    .map(\.processIdentifier)
+            }
         )
 
         for pid in agentPIDs {

@@ -743,4 +743,56 @@ final class MenuBarGeometryTests: XCTestCase {
         model.onSetHoverEnabled?(false)
         XCTAssertEqual(toggledHover, false)
     }
+
+    func testCollapsedSpacerLengthStaysWithinNotchedMenuBarTrack() {
+        let screen = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1243),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1205.5),
+            auxiliaryTopLeftArea: CGRect(x: 0, y: 1205.5, width: 856, height: 37.5),
+            auxiliaryTopRightArea: CGRect(x: 1064, y: 1205.5, width: 856, height: 37.5)
+        )
+        let mainFrame = CGRect(x: 1473, y: 1205, width: 40, height: 38)
+        let length = MenuBarGeometry.collapsedSpacerLength(for: screen, mainFrame: mainFrame)
+
+        XCTAssertGreaterThanOrEqual(length, 409)
+        XCTAssertLessThan(length, 856)
+    }
+
+    func testNotificationCenterIgnoresDesktopWidgetsAndDetectsEmergingControlCenter() {
+        let desktopWidget: [String: Any] = [
+            kCGWindowOwnerName as String: "Notification Center",
+            kCGWindowOwnerPID as String: 799,
+            kCGWindowNumber as String: 401,
+            kCGWindowLayer as String: -2147483601,
+            kCGWindowIsOnscreen as String: true,
+            kCGWindowAlpha as String: 1.0,
+            kCGWindowBounds as String: CGRect(x: 188, y: 244, width: 360, height: 360).dictionaryRepresentation
+        ]
+
+        XCTAssertFalse(
+            MenuBarGeometry.hasVisibleNotificationCenterWindow(in: [desktopWidget], screenWidth: 1920)
+        )
+
+        let fadingControlCenter: [String: Any] = [
+            kCGWindowOwnerName as String: "Control Center",
+            kCGWindowOwnerPID as String: 653,
+            kCGWindowNumber as String: 402,
+            kCGWindowLayer as String: 25,
+            kCGWindowIsOnscreen as String: true,
+            kCGWindowAlpha as String: 0.35,
+            kCGWindowBounds as String: CGRect(x: 1500, y: 42, width: 340, height: 520).dictionaryRepresentation
+        ]
+
+        XCTAssertTrue(
+            MenuBarGeometry.openMenuAndPopoverWindows(
+                in: [desktopWidget, fadingControlCenter],
+                popupMenuLayer: 101,
+                statusLayer: 25,
+                menuBarHeight: 38,
+                screenWidth: 1920,
+                rightAreaMinX: 1064,
+                popoverMinimumAlpha: 0.15
+            ).map(\.windowID) == [402]
+        )
+    }
 }

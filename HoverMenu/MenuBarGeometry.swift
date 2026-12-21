@@ -268,7 +268,8 @@ enum MenuBarGeometry {
         screenWidth: CGFloat = 0,
         rightAreaMinX: CGFloat? = nil,
         notchGapHorizontalRange: ClosedRange<CGFloat>? = nil,
-        statusItemOwnerPIDs: Set<pid_t> = []
+        statusItemOwnerPIDs: Set<pid_t> = [],
+        popoverMinimumAlpha: Double = 0.95
     ) -> [OpenMenuWindow] {
         let layerKey = kCGWindowLayer as String
         let alphaKey = kCGWindowAlpha as String
@@ -290,7 +291,7 @@ enum MenuBarGeometry {
             let alpha = (info[alphaKey] as? Double) ?? 1.0
             let ownerName = (info[ownerKey] as? String) ?? ""
             let isNotificationCenter = notificationCenterOwnerNames.contains(ownerName)
-            let minimumAlpha = isNotificationCenter ? 0.5 : 0.95
+            let minimumAlpha = isNotificationCenter ? min(0.5, popoverMinimumAlpha) : popoverMinimumAlpha
             if alpha < minimumAlpha {
                 continue
             }
@@ -320,14 +321,14 @@ enum MenuBarGeometry {
                                           layer >= statusLayer &&
                                           layer <= popupMenuLayer + 5 &&
                                           rect.height > menuBarHeight + 4 &&
-                                          rect.minY <= menuBarHeight + 40
+                                          rect.minY <= menuBarHeight + 56
 
             let isRightEdgeAnchoredFloat: Bool
             if !isNotificationCenter &&
                layer >= floatingLayer && layer < statusLayer &&
                rect.height > menuBarHeight + 4 &&
                rect.minY >= menuBarHeight - 8 &&
-               rect.minY <= menuBarHeight + 24 &&
+               rect.minY <= menuBarHeight + 48 &&
                (screenWidth <= 0 || rect.width <= 600) {
                 let anchoredRight = rect.midX >= rightThresholdX - 80
                 isRightEdgeAnchoredFloat = anchoredRight || appleMenuOwnerNames.contains(ownerName)
@@ -339,13 +340,18 @@ enum MenuBarGeometry {
                                              layer >= 0 && layer < floatingLayer &&
                                              statusItemOwnerPIDs.contains(ownerPID) &&
                                              rect.height > menuBarHeight + 4 &&
-                                             rect.height <= 750 &&
+                                             rect.height <= 900 &&
                                              rect.minY >= menuBarHeight - 8 &&
-                                             rect.minY <= menuBarHeight + 24 &&
+                                             rect.minY <= menuBarHeight + 48 &&
                                              (screenWidth <= 0 || rect.width <= 600) &&
                                              rect.midX >= rightThresholdX - 80
 
+            let isNotificationCenterRightAnchored = screenWidth <= 0 ||
+                                                    rect.maxX >= screenWidth - 80 ||
+                                                    rect.minX >= screenWidth * 0.5
             let isNotificationCenterDrawer = isNotificationCenter &&
+                                             layer >= 0 &&
+                                             isNotificationCenterRightAnchored &&
                                              rect.height >= 200 &&
                                              rect.width >= 150
 
@@ -426,7 +432,18 @@ enum MenuBarGeometry {
 
     /// Returns `true` when `item` represents the wide right-edge macOS Clock button (toggles Notification Center).
     static func isClockStatusItem(_ item: MenuBarStatusItem, screenWidth: CGFloat) -> Bool {
-        item.isAppleItem && item.rect.width >= 60 && item.rect.maxX >= screenWidth - 40
+        item.isAppleItem && item.rect.width >= 55 && item.rect.maxX >= screenWidth - 40
+    }
+
+    /// Spatial fallback when macOS Accessibility does not expose individual Clock bounds.
+    static func isPointInClockRegion(
+        cgPoint: CGPoint,
+        screenFrameCG: CGRect,
+        clockRegionWidth: CGFloat = 150
+    ) -> Bool {
+        cgPoint.x >= screenFrameCG.maxX - clockRegionWidth &&
+        cgPoint.x <= screenFrameCG.maxX &&
+        cgPoint.y >= screenFrameCG.minY
     }
 
     /// Decides whether to skip clicking when a menu or popover is already open.
@@ -506,6 +523,7 @@ enum MenuBarGeometry {
         screenWidth: CGFloat = 0,
         minimumAlpha: Double = 0.25
     ) -> Bool {
+        let layerKey = kCGWindowLayer as String
         let ownerKey = kCGWindowOwnerName as String
         let onscreenKey = kCGWindowIsOnscreen as String
         let alphaKey = kCGWindowAlpha as String
@@ -514,6 +532,9 @@ enum MenuBarGeometry {
         for info in windowInfoList {
             guard let ownerName = info[ownerKey] as? String,
                   notificationCenterOwnerNames.contains(ownerName) else {
+                continue
+            }
+            if let layer = info[layerKey] as? Int, layer < 0 {
                 continue
             }
             if let onscreen = info[onscreenKey] as? Bool, !onscreen {
@@ -534,6 +555,9 @@ enum MenuBarGeometry {
             if screenWidth > 0 && (rect.minX >= screenWidth - 2 || rect.maxX <= 2) {
                 continue
             }
+            if screenWidth > 0 && rect.maxX < screenWidth - 80 && rect.minX < screenWidth * 0.5 {
+                continue
+            }
             return true
         }
         return false
@@ -547,6 +571,26 @@ enum MenuBarGeometry {
     ) -> Bool {
         cgPoint.x >= screenFrameCG.maxX - cornerSize &&
         cgPoint.y <= screenFrameCG.minY + cornerSize
+    }
+
+    /// Computes a spacer length that fits strictly within the right menu bar track so WindowServer
+    /// pushes all status items left of the spacer offscreen/behind the notch rather than discarding the spacer itself.
+    static func collapsedSpacerLength(
+        for screen: ScreenMetrics,
+        mainFrame: CGRect,
+        expandedLength: CGFloat = 14
+    ) -> CGFloat {
+        if let rightArea = screen.auxiliaryTopRightArea, !rightArea.isEmpty {
+            let maxAllowed = max(240, floor(rightArea.width - 24))
+            let distanceToNotch = max(0, mainFrame.minX - rightArea.minX)
+            let desired = ceil(distanceToNotch + 28)
+            return min(maxAllowed, max(max(expandedLength + 200, 280), desired))
+        }
+
+        let maxAllowed = max(320, floor(screen.frame.width * 0.65))
+        let distanceToLeft = max(0, mainFrame.minX - screen.frame.minX)
+        let desired = ceil(distanceToLeft + 28)
+        return min(maxAllowed, max(320, desired))
     }
 
     /// Verifies that the hidden collapse spacer sits immediately to the left of DoubleThink's main icon.
